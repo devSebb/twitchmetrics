@@ -21,6 +21,7 @@ export type DispatchSlot = {
     | "scheduled-jobs.yml"
     | "creator-snapshots.yml"
     | "sh-daily-sessions.yml"
+    | "sh-live-metrics.yml"
     | "youtube-subscriber-sweep.yml";
   inputs: Record<string, string>;
 };
@@ -85,6 +86,13 @@ export const DISPATCH_SLOTS = {
     cron: "30 5 * * *",
     workflow: "sh-daily-sessions.yml",
     inputs: { days: "4" },
+  },
+  // Stream Hatchet's 7, 30 and 90-day creator totals. The day is complete at
+  // about 07:35 UTC; a day that is late is picked up by the next run.
+  "sh-live-metrics": {
+    cron: "30 8 * * *",
+    workflow: "sh-live-metrics.yml",
+    inputs: {},
   },
   // Fresh YouTube subscriber counts from the YouTube API for every listed
   // channel (~5,800 of the 10,000 daily quota units). After the tier jobs,

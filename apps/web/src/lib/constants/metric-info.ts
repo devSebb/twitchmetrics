@@ -41,6 +41,11 @@ export const CREATOR_STATS_INFO = {
     body: "The highest audience on a single platform in the period.",
     source: `${SH_DAILY} (daily peak per channel). Creators Stream Hatchet doesn't cover: the highest of our own live readings.`,
   },
+  combinedPeakViewers: {
+    title: "Peak Viewers",
+    body: "The highest audience in the period, counting every platform the creator was live on at that moment.",
+    source: "Stream Hatchet's 7, 30 and 90-day creator totals, updated daily.",
+  },
   avgViewers: {
     title: "Avg Viewers",
     body: "Average concurrent viewers while live: total minutes watched divided by airtime, across all platforms.",

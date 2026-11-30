@@ -208,15 +208,22 @@ export function StatsRow({ profile, statsContext }: StatsRowProps) {
       info: info(CREATOR_STATS_INFO.avgAirtime),
     },
     {
-      label: creatorStatLabel("peakViewers", period),
+      // Stream Hatchet's combined peak where it has one for the creator;
+      // otherwise the best single platform, and labelled as that.
+      label: creatorStatLabel(
+        streamingStats?.peakCombined ? "combinedPeakViewers" : "peakViewers",
+        period,
+      ),
       value:
         streamingStats?.peakViewers != null
           ? formatNumber(streamingStats.peakViewers)
           : "—",
-      platforms: streamingStats?.peakPlatform
-        ? [streamingStats.peakPlatform]
-        : [],
-      info: info(CREATOR_STATS_INFO.peakViewers),
+      platforms: streamingStats?.peakPlatforms ?? [],
+      info: info(
+        streamingStats?.peakCombined
+          ? CREATOR_STATS_INFO.combinedPeakViewers
+          : CREATOR_STATS_INFO.peakViewers,
+      ),
     },
     {
       label: creatorStatLabel("avgViewers", period),

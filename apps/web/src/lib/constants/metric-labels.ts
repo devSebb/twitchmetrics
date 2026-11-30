@@ -57,14 +57,18 @@ export type CreatorStatMetric =
   | "airtime"
   | "avgAirtime"
   | "peakViewers"
+  | "combinedPeakViewers"
   | "avgViewers"
   | "newFollowers";
 
 const CREATOR_STAT_NAMES: Record<CreatorStatMetric, string> = {
   airtime: "Airtime",
   avgAirtime: "Avg Airtime",
-  // Until a combined simulcast peak exists this is the best single platform.
+  // The best single platform: shown where Stream Hatchet's combined peak is
+  // not available (6 months, 1 year, creators its totals do not cover).
   peakViewers: "Best-Platform Peak",
+  // All platforms at the same moment, as in Stream Hatchet BI.
+  combinedPeakViewers: "Peak Viewers",
   avgViewers: "Avg Viewers",
   newFollowers: "New Followers",
 };

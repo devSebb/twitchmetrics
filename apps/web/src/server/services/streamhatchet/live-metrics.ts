@@ -1,0 +1,132 @@
+/**
+ * Stream Hatchet's own 7, 30 and 90-day totals per creator (ShLiveMetric,
+ * workers/streamhatchet-live-metrics.ts): what Stream Hatchet BI shows for a
+ * creator. Airtime counts a simulcast once and the peak is the platforms'
+ * viewers at the same moment, which daily rows cannot give.
+ *
+ * A creator row is usable in a window only where Stream Hatchet's contact and
+ * the profile are the same creator in it (the importer's SAME_CREATOR_SHARE);
+ * readers keep their own figures for the others.
+ */
+import type { Platform, PrismaClient } from "@twitchmetrics/database";
+import { internalPlatformForStreamHatchet } from "@/server/services/streamhatchet-identity";
+
+const DATASET = "live_metrics";
+const DAY_MS = 24 * 60 * 60 * 1000;
+const DATE_TTL_MS = 5 * 60 * 1000;
+/**
+ * The file's day may trail the day the other stats end on: it lands about
+ * three hours after the daily import starts. Older than this and the import
+ * has been failing; the reader's own figures are fresher.
+ */
+const MAX_LAG_DAYS = 2;
+
+const WINDOW_OF_DAYS = { 7: "7d", 30: "30d", 90: "90d" } as const;
+export type LiveMetricDays = keyof typeof WINDOW_OF_DAYS;
+
+export function isLiveMetricDays(days: number): days is LiveMetricDays {
+  return Object.hasOwn(WINDOW_OF_DAYS, days);
+}
+
+export type CreatorLiveTotals = {
+  /** Last day of the window (UTC midnight). */
+  date: Date;
+  airtimeMinutes: number;
+  hoursWatched: number;
+  avgViewers: number;
+  /** Viewers on every platform at the same moment. */
+  peakViewers: number;
+  /** Platforms live in the window. */
+  platforms: Platform[];
+};
+
+const dateCache = new WeakMap<
+  object,
+  { fetchedAt: number; value: Promise<Date | null> }
+>();
+
+/** The day the table holds in full: the newest completed import. */
+export function getLiveMetricsDate(db: PrismaClient): Promise<Date | null> {
+  const cached = dateCache.get(db);
+  if (cached && Date.now() - cached.fetchedAt < DATE_TTL_MS) {
+    return cached.value;
+  }
+  const value = db.streamHatchetSourceObject
+    .findFirst({
+      where: { dataset: DATASET, status: "completed" },
+      orderBy: { partitionDate: "desc" },
+      select: { partitionDate: true },
+    })
+    .then((row) => row?.partitionDate ?? null);
+  value.catch(() => dateCache.delete(db));
+  dateCache.set(db, { fetchedAt: Date.now(), value });
+  return value;
+}
+
+type MetricRow = {
+  level: string;
+  platform: string;
+  usable: boolean;
+  airtimeMinutes: number;
+  hoursWatched: number;
+  avgViewers: number;
+  peakViewers: number;
+};
+
+/** Picks the window's totals out of a profile's rows. Exported for tests. */
+export function creatorTotalsFromRows(
+  rows: MetricRow[],
+  date: Date,
+): CreatorLiveTotals | null {
+  const creator = rows.find((row) => row.level === "creator" && row.usable);
+  // Live in the 90 days but not in this window: nothing to show from here.
+  if (!creator || creator.airtimeMinutes <= 0) return null;
+  const platforms = new Set<Platform>();
+  for (const row of rows) {
+    if (row.level !== "channel" || row.airtimeMinutes <= 0) continue;
+    const platform = internalPlatformForStreamHatchet(row.platform);
+    if (platform) platforms.add(platform);
+  }
+  return {
+    date,
+    airtimeMinutes: creator.airtimeMinutes,
+    hoursWatched: creator.hoursWatched,
+    avgViewers: creator.avgViewers,
+    peakViewers: creator.peakViewers,
+    platforms: [...platforms].sort(),
+  };
+}
+
+/**
+ * Stream Hatchet's totals for a creator over the `days` ending on the file's
+ * day, or null: no usable creator row for the profile, not live in the window, or
+ * the file is more than MAX_LAG_DAYS behind `lastCompleteDay`.
+ */
+export async function getCreatorLiveTotals(
+  db: PrismaClient,
+  creatorProfileId: string,
+  days: LiveMetricDays,
+  lastCompleteDay: Date,
+): Promise<CreatorLiveTotals | null> {
+  const date = await getLiveMetricsDate(db);
+  if (!date) return null;
+  if (lastCompleteDay.getTime() - date.getTime() > MAX_LAG_DAYS * DAY_MS) {
+    return null;
+  }
+  const window = WINDOW_OF_DAYS[days];
+  const rows = await db.shLiveMetric.findMany({
+    where: { creatorProfileId, date, level: { in: ["creator", "channel"] } },
+  });
+  return creatorTotalsFromRows(
+    rows.map((row) => ({
+      level: row.level,
+      platform: row.platform,
+      usable: row[`usable${window}`],
+      airtimeMinutes: row[`airtimeMinutes${window}`],
+      hoursWatched: row[`hoursWatched${window}`],
+      avgViewers: row[`avgViewers${window}`],
+      peakViewers: row[`peakViewers${window}`],
+    })),
+    date,
+  );
+}

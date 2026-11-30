@@ -11,6 +11,7 @@ import {
   averageSessionAirtime,
   clipVodsToWindow,
   combineViewerStats,
+  completeDayWindow,
   computeFollowerGain,
   extractSnapshotViewerStats,
   FOLLOWER_VERIFY_TOLERANCE_DAYS,
@@ -21,6 +22,10 @@ import {
   getStatsWindow,
   loadSessionSpans,
 } from "@/server/services/creator-streaming-stats";
+import {
+  getCreatorLiveTotals,
+  isLiveMetricDays,
+} from "@/server/services/streamhatchet/live-metrics";
 import { CREATOR_STAT_PERIOD_DAYS } from "@/lib/stats-period";
 import {
   getStreamHatchetAccounts,
@@ -497,7 +502,24 @@ export const snapshotRouter = router({
       // N whole UTC days ending on the newest day SH data is complete for.
       // Every source below is held to it, so the dates the tiles print are
       // the dates every number covers.
-      const window = await getStatsWindow(days);
+      let window = await getStatsWindow(days);
+      // Stream Hatchet's own totals for the creator, where it has them for
+      // this profile and window (7, 30 and 90 days). They end on the day of
+      // its file, so every other figure is held to that day too.
+      const liveTotals = isLiveMetricDays(days)
+        ? await getCreatorLiveTotals(
+            ctx.prisma,
+            input.creatorProfileId,
+            days,
+            window.lastDay,
+          ).catch(() => null)
+        : null;
+      if (
+        liveTotals &&
+        liveTotals.date.getTime() !== window.lastDay.getTime()
+      ) {
+        window = completeDayWindow(days, liveTotals.date);
+      }
       const since = window.start;
 
       // Fetch snapshots with extendedMetrics for viewer stats
@@ -748,12 +770,39 @@ export const snapshotRouter = router({
       );
       if (twitchApiAirtimeUsed) airtimePlatforms.add("twitch");
 
+      // Stream Hatchet's totals win over ours: airtime with a simulcast
+      // counted once, the average over that airtime, and the peak of all
+      // platforms at the same moment, as Stream Hatchet BI shows them.
+      // Avg Airtime and followers are not in its file and stay as computed.
+      const totals = liveTotals
+        ? {
+            airTimeSeconds: liveTotals.airtimeMinutes * 60,
+            peakViewers: liveTotals.peakViewers,
+            avgViewers: Math.round(liveTotals.avgViewers),
+            platforms: [
+              ...new Set<Platform>([...allPlatforms, ...liveTotals.platforms]),
+            ],
+            airtimePlatforms: liveTotals.platforms,
+            viewerPlatforms: liveTotals.platforms,
+            peakPlatforms: liveTotals.platforms,
+            peakCombined: true,
+          }
+        : {
+            airTimeSeconds,
+            peakViewers,
+            avgViewers,
+            platforms: [...allPlatforms] as Platform[],
+            airtimePlatforms: [...airtimePlatforms],
+            viewerPlatforms,
+            peakPlatforms: peakPlatform ? [peakPlatform] : [],
+            // The best single platform, not all of them at the same moment.
+            peakCombined: false,
+          };
+
       return {
-        airTimeSeconds,
+        ...totals,
         avgAirTimeSeconds,
         streamCount,
-        peakViewers,
-        avgViewers,
         // Null when no platform has a reading near both window edges.
         followersGain,
         followerPlatforms: platformsWithFollowerData,
@@ -762,10 +811,6 @@ export const snapshotRouter = router({
         // UTC midnights of the first and last day, both inclusive.
         periodStart: since.toISOString(),
         periodEnd: window.lastDay.toISOString(),
-        platforms: [...allPlatforms] as Platform[],
-        airtimePlatforms: [...airtimePlatforms],
-        viewerPlatforms,
-        peakPlatform,
       };
     }),
 

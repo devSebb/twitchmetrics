@@ -1189,6 +1189,58 @@ model ShChannelDaily {
   @@index([platform, date, peakViewers(sort: Desc)])
 }
 
+/// Stream Hatchet's 7, 30 and 90-day totals (workers/streamhatchet-live-metrics.ts),
+/// the newest day only. A channel row per channel we hold; a creator row where
+/// Stream Hatchet's contact and our profile are the same creator. On a creator
+/// row airtime counts a simulcast once (globalAirtimeMinutes is the plain sum)
+/// and the peak is the platforms' viewers at the same moment, as in Stream
+/// Hatchet BI.
+model ShLiveMetric {
+  id String @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+
+  /// The last day of the windows (UTC).
+  date  DateTime @db.Date
+  /// "channel" or "creator".
+  level String
+
+  contactId        BigInt
+  creatorProfileId String  @db.Uuid
+  /// Stream Hatchet's code (twitch, kick, yt); empty on a creator row.
+  platform         String  @default("")
+  /// Empty on creator rows.
+  platformUserId   String  @default("")
+  username         String?
+
+  /// Creator rows: whether the contact and the profile are the same creator
+  /// in that window. Always true on channel rows.
+  usable7d  Boolean @default(false)
+  usable30d Boolean @default(false)
+  usable90d Boolean @default(false)
+
+  avgViewers7d           Float @default(0)
+  peakViewers7d          Int   @default(0)
+  hoursWatched7d         Float @default(0)
+  airtimeMinutes7d       Int   @default(0)
+  globalAirtimeMinutes7d Int   @default(0)
+
+  avgViewers30d           Float @default(0)
+  peakViewers30d          Int   @default(0)
+  hoursWatched30d         Float @default(0)
+  airtimeMinutes30d       Int   @default(0)
+  globalAirtimeMinutes30d Int   @default(0)
+
+  avgViewers90d           Float @default(0)
+  peakViewers90d          Int   @default(0)
+  hoursWatched90d         Float @default(0)
+  airtimeMinutes90d       Int   @default(0)
+  globalAirtimeMinutes90d Int   @default(0)
+
+  updatedAt DateTime @default(now()) @updatedAt
+
+  @@unique([date, level, platform, platformUserId, contactId])
+  @@index([creatorProfileId, level])
+}
+
 /// One game on one platform on one UTC day, from the per-minute game file:
 /// every channel counts, also the ones we hold no profile for.
 model ShGameDaily {
