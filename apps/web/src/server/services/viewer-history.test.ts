@@ -14,6 +14,7 @@ type Snapshot = { snapshotAt: Date; extendedMetrics: unknown };
 function fakePrisma(data: {
   accounts?: { platform: string; platformUserId: string }[];
   rollups?: Rollup[];
+  fileRows?: Rollup[];
   snapshots?: Snapshot[];
 }) {
   const snapshots = data.snapshots ?? [];
@@ -27,6 +28,7 @@ function fakePrisma(data: {
       ),
     },
     channelDailyRollup: { findMany: vi.fn(async () => data.rollups ?? []) },
+    shChannelDaily: { findMany: vi.fn(async () => data.fileRows ?? []) },
     metricSnapshot: {
       findFirst: vi.fn(async () => snapshots[snapshots.length - 1] ?? null),
       findMany: vi.fn(async () => snapshots),
@@ -227,5 +229,34 @@ describe("getViewerHistory", () => {
     const history = await getViewerHistory(client, input);
 
     expect(history.liveInfo).toEqual({ viewers: 7100 });
+  });
+
+  it("takes a day from Stream Hatchet's daily file over the session rollups", async () => {
+    const row = (
+      date: string,
+      averageViewers: number,
+      peakViewers: number,
+    ) => ({
+      platform: "twitch",
+      date: day(date),
+      averageViewers,
+      peakViewers,
+      primaryGameName: "Just Chatting",
+    });
+    const { client } = fakePrisma({
+      accounts: [{ platform: "twitch", platformUserId: "tw-1" }],
+      rollups: [row("2026-10-13", 900, 1500), row("2026-10-14", 1000, 2000)],
+      fileRows: [row("2026-10-14", 1100, 2400), row("2026-10-12", 700, 800)],
+    });
+
+    const history = await getViewerHistory(client, input);
+
+    expect(
+      history.points.map((p) => [p.date.slice(0, 10), p.viewers, p.peak]),
+    ).toEqual([
+      ["2026-10-12", 700, 800],
+      ["2026-10-13", 900, 1500],
+      ["2026-10-14", 1100, 2400],
+    ]);
   });
 });

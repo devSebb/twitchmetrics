@@ -32,10 +32,12 @@ export type ViewerHistory = {
 
 type SnapshotRow = { snapshotAt: Date; extendedMetrics: unknown };
 
-// Viewer history for the Viewer Count widget. StreamHatchet daily rollups
-// (one point per streamed day) come first: they are measured over every
-// minute of every stream, so the line and its peak match Stream Hatchet and
-// the Recent Streams widget. Our own MetricSnapshots are one live reading
+// Viewer history for the Viewer Count widget: one point per streamed day.
+// A day comes from Stream Hatchet's daily channel file (ShChannelDaily, what
+// BI shows and what the tiles above the chart add up) and, where the file
+// has no row for it, from the rollups built from Stream Hatchet's sessions.
+// Both are measured over every minute of every stream, so the line and its
+// peak match Stream Hatchet. Our own MetricSnapshots are one live reading
 // every 6–24 h, which lands on a random moment of a stream and almost never
 // on its peak (QA 2026-11, ibai 30d: snapshot max 108,786 vs SH peak
 // 127,045). Snapshots remain the series for creators Stream Hatchet doesn't
@@ -106,55 +108,117 @@ async function getStreamHatchetDailyPoints(
   const identity = streamHatchetRollupIdentityWhere(accounts);
   if (identity.length === 0) return new Map();
 
-  const rollups = await prisma.channelDailyRollup.findMany({
-    where: { OR: identity, date: { gte: since } },
-    select: {
-      platform: true,
-      date: true,
-      averageViewers: true,
-      peakViewers: true,
-      primaryGameName: true,
-    },
-    orderBy: { date: "asc" },
+  const fileIdentity = accounts.flatMap((account) => {
+    const platform = PROFILE_FILE_PLATFORM[account.platform];
+    return platform
+      ? [{ platform, platformUserId: account.platformUserId }]
+      : [];
   });
+  const select = {
+    platform: true,
+    date: true,
+    averageViewers: true,
+    peakViewers: true,
+    primaryGameName: true,
+  } as const;
+  const [rollups, fileRows] = await Promise.all([
+    prisma.channelDailyRollup.findMany({
+      where: { OR: identity, date: { gte: since } },
+      select,
+      orderBy: { date: "asc" },
+    }),
+    // Every day named: the index is (platform, date, channel), so a date
+    // range reads each day's whole platform (see popular-games.ts).
+    fileIdentity.length > 0
+      ? prisma.shChannelDaily.findMany({
+          where: { OR: fileIdentity, date: { in: daysFrom(since) } },
+          select,
+        })
+      : [],
+  ]);
 
-  // yt/ytg can both contribute rows for one day — keep the max.
-  type Day = { viewers: number; peak: number | null; game: string | null };
+  const fromRollups = dailyPoints(rollups);
+  const fromFile = dailyPoints(fileRows);
+  const platforms = new Set([...fromRollups.keys(), ...fromFile.keys()]);
+  return new Map(
+    [...platforms].map((platform) => {
+      // The file's day replaces the rollups' one.
+      const byDay = new Map([
+        ...(fromRollups.get(platform) ?? []),
+        ...(fromFile.get(platform) ?? []),
+      ]);
+      return [platform, toPoints(byDay)];
+    }),
+  );
+}
+
+/** Platform codes in Stream Hatchet's daily channel file (ShChannelDaily). */
+const PROFILE_FILE_PLATFORM: Partial<Record<Platform, string>> = {
+  kick: "kick",
+  twitch: "twitch",
+  youtube: "yt",
+};
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+/** UTC days from `since` to today. */
+function daysFrom(since: Date): Date[] {
+  const days: Date[] = [];
+  for (
+    let day = Math.floor(since.getTime() / DAY_MS) * DAY_MS;
+    day <= Date.now();
+    day += DAY_MS
+  ) {
+    days.push(new Date(day));
+  }
+  return days;
+}
+
+type DailyRow = {
+  platform: string;
+  date: Date;
+  averageViewers: number | null;
+  peakViewers: number | null;
+  primaryGameName: string | null;
+};
+type Day = { viewers: number; peak: number | null; game: string | null };
+
+/**
+ * One entry per platform and day. Two rows for a day (yt and ytg, or two
+ * channels on a platform) keep the higher average and the higher peak.
+ */
+function dailyPoints(rows: DailyRow[]): Map<Platform, Map<string, Day>> {
   const byPlatform = new Map<Platform, Map<string, Day>>();
-  for (const rollup of rollups) {
-    const platform = internalPlatformForStreamHatchet(rollup.platform);
-    if (!platform || rollup.averageViewers == null) continue;
+  for (const row of rows) {
+    const platform = internalPlatformForStreamHatchet(row.platform);
+    if (!platform || row.averageViewers == null) continue;
     const byDay = byPlatform.get(platform) ?? new Map<string, Day>();
     byPlatform.set(platform, byDay);
-    const dayKey = rollup.date.toISOString();
-    const viewers = Math.round(rollup.averageViewers);
+    const dayKey = row.date.toISOString();
+    const viewers = Math.round(row.averageViewers);
     const existing = byDay.get(dayKey);
     const peak =
-      rollup.peakViewers === null
+      row.peakViewers === null
         ? (existing?.peak ?? null)
-        : Math.max(existing?.peak ?? 0, rollup.peakViewers);
+        : Math.max(existing?.peak ?? 0, row.peakViewers);
     if (!existing || viewers > existing.viewers) {
-      byDay.set(dayKey, {
-        viewers,
-        peak,
-        game: rollup.primaryGameName ?? null,
-      });
+      byDay.set(dayKey, { viewers, peak, game: row.primaryGameName ?? null });
     } else if (peak !== existing.peak) {
       existing.peak = peak;
     }
   }
+  return byPlatform;
+}
 
-  return new Map(
-    [...byPlatform].map(([platform, byDay]) => [
-      platform,
-      [...byDay].map(([date, entry]) => ({
-        date,
-        viewers: entry.viewers,
-        ...(entry.peak !== null ? { peak: entry.peak } : {}),
-        ...(entry.game !== null ? { game: entry.game } : {}),
-      })),
-    ]),
-  );
+function toPoints(byDay: Map<string, Day>): ViewerHistoryPoint[] {
+  return [...byDay]
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([date, entry]) => ({
+      date,
+      viewers: entry.viewers,
+      ...(entry.peak !== null ? { peak: entry.peak } : {}),
+      ...(entry.game !== null ? { game: entry.game } : {}),
+    }));
 }
 
 function snapshotPoints(snapshots: SnapshotRow[]): ViewerHistoryPoint[] {
