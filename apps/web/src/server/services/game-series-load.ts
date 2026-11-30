@@ -63,20 +63,23 @@ async function loadDailyAverages(
 
 /**
  * Platforms whose slots come from Stream Hatchet's per-minute game file
- * (ShGameMinuteSeries, workers/streamhatchet-profile-game.ts). YouTube waits:
- * its game file and its channel file disagree by about 10 % (164M against
- * 183M hours on 2026-11-24) and Stream Hatchet is checking which one BI uses.
+ * (ShGameMinuteSeries, workers/streamhatchet-profile-game.ts), by Stream
+ * Hatchet's code. YouTube joined on 2026-11-30: its game file ran about 10 %
+ * under its channel file until Stream Hatchet regenerated it (equal on all 90
+ * days checked, 2026-11-27).
  */
 const GAME_FILE_PLATFORMS: Record<string, SeriesPlatform> = {
   twitch: "twitch",
   kick: "kick",
+  yt: "youtube",
 };
 const SLOT_MINUTES = SLOT_MS / 60_000;
 
 /**
  * The per-minute file's days inside the window, folded to 30-minute slots in
  * the database (a 30-day window is ~170,000 minute values per platform).
- * A game's spellings add up minute by minute.
+ * A game's spellings add up minute by minute. YouTube leaves out its video
+ * categories (names.youtube).
  */
 async function loadGameFileSlots(
   prisma: PrismaClient,
@@ -87,92 +90,81 @@ async function loadGameFileSlots(
   const names = await streamHatchetNamesForGame(prisma, input.gameId, from);
   if (names.all.length === 0) return empty;
 
+  // Platform rows ('' = all platforms together, for the combined peak): the
+  // highest minute of the slot, and for a platform its mean over the slot.
   const rows = await prisma.$queryRaw<
     {
+      platform: string;
       date: Date;
       slot: number;
-      twitchViewers: number;
-      twitchChannels: number;
-      twitchPeak: number;
-      kickViewers: number;
-      kickChannels: number;
-      kickPeak: number;
-      peakTotal: number;
-      hasTwitch: boolean;
-      hasKick: boolean;
+      viewers: number;
+      channels: number;
+      peak: number;
     }[]
   >(Prisma.sql`
-    WITH minutes AS (
-      SELECT s.date, s."startMinute" + t.i - 1 AS minute,
-             sum(t.v) FILTER (WHERE s.platform = 'twitch') AS tw,
-             sum(t.c) FILTER (WHERE s.platform = 'twitch') AS twc,
-             sum(t.v) FILTER (WHERE s.platform = 'kick') AS kk,
-             sum(t.c) FILTER (WHERE s.platform = 'kick') AS kkc
+    WITH per AS (
+      SELECT s.platform, s.date, s."startMinute" + t.i - 1 AS minute,
+             sum(t.v) AS v, sum(t.c) AS c
       FROM "ShGameMinuteSeries" s,
            unnest(s.viewers, s.channels) WITH ORDINALITY AS t(v, c, i)
-      WHERE s.platform = ANY(${Object.keys(GAME_FILE_PLATFORMS)}::text[])
-        AND s."gameName" = ANY(${names.all}::text[])
-        AND s.date BETWEEN ${from}::date AND ${input.until}::date
-      GROUP BY 1, 2
+      WHERE s.date BETWEEN ${from}::date AND ${input.until}::date
+        AND (
+          (s.platform IN ('twitch', 'kick') AND s."gameName" = ANY(${names.all}::text[]))
+          OR (s.platform = 'yt' AND s."gameName" = ANY(${names.youtube}::text[]))
+        )
+      GROUP BY 1, 2, 3
     ),
-    days AS (
-      SELECT date, bool_or(tw IS NOT NULL) AS has_twitch,
-             bool_or(kk IS NOT NULL) AS has_kick
-      FROM minutes GROUP BY 1
+    together AS (
+      SELECT date, minute, sum(v) AS v FROM per GROUP BY 1, 2
     )
-    SELECT m.date, (m.minute / ${SLOT_MINUTES}::int)::int AS slot,
-           (sum(COALESCE(m.tw, 0)) / ${SLOT_MINUTES}::float8)::float8 AS "twitchViewers",
-           (sum(COALESCE(m.twc, 0)) / ${SLOT_MINUTES}::float8)::float8 AS "twitchChannels",
-           max(COALESCE(m.tw, 0))::float8 AS "twitchPeak",
-           (sum(COALESCE(m.kk, 0)) / ${SLOT_MINUTES}::float8)::float8 AS "kickViewers",
-           (sum(COALESCE(m.kkc, 0)) / ${SLOT_MINUTES}::float8)::float8 AS "kickChannels",
-           max(COALESCE(m.kk, 0))::float8 AS "kickPeak",
-           max(COALESCE(m.tw, 0) + COALESCE(m.kk, 0))::float8 AS "peakTotal",
-           d.has_twitch AS "hasTwitch", d.has_kick AS "hasKick"
-    FROM minutes m JOIN days d USING (date)
-    GROUP BY m.date, 2, d.has_twitch, d.has_kick
+    SELECT platform, date, (minute / ${SLOT_MINUTES}::int)::int AS slot,
+           (sum(v) / ${SLOT_MINUTES}::float8)::float8 AS viewers,
+           (sum(c) / ${SLOT_MINUTES}::float8)::float8 AS channels,
+           max(v)::float8 AS peak
+    FROM per GROUP BY 1, 2, 3
+    UNION ALL
+    SELECT '' AS platform, date, (minute / ${SLOT_MINUTES}::int)::int AS slot,
+           0::float8, 0::float8, max(v)::float8
+    FROM together GROUP BY 2, 3
   `);
   if (rows.length === 0) return empty;
 
-  const twitch = new Map<number, GameFileSlot>();
-  const kick = new Map<number, GameFileSlot>();
+  const platforms: Partial<Record<SeriesPlatform, Map<number, GameFileSlot>>> =
+    {};
   const peakTotals = new Map<number, number>();
   const zero: GameFileSlot = { viewers: 0, channels: 0, peak: 0 };
-  // A covered day has all its slots: one the game was not live in is zero.
-  const days = new Map<number, { hasTwitch: boolean; hasKick: boolean }>();
-  for (const row of rows) {
-    days.set(row.date.getTime(), {
-      hasTwitch: row.hasTwitch,
-      hasKick: row.hasKick,
-    });
-  }
-  for (const [dayStart, has] of days) {
+  // A day a platform has in the file has all its slots: one the game was not
+  // live in is zero.
+  const filled = new Set<string>();
+  const fillDay = (platform: string, dayStart: number) => {
+    const key = `${platform} ${dayStart}`;
+    if (filled.has(key)) return;
+    filled.add(key);
+    const series = GAME_FILE_PLATFORMS[platform];
     for (let slot = 0; slot < 1440 / SLOT_MINUTES; slot++) {
       const start = dayStart + slot * SLOT_MS;
-      if (has.hasTwitch) twitch.set(start, zero);
-      if (has.hasKick) kick.set(start, zero);
-      peakTotals.set(start, 0);
+      if (series) (platforms[series] ??= new Map()).set(start, zero);
+      else peakTotals.set(start, 0);
     }
+  };
+  for (const row of rows) {
+    if (row.platform !== "" && !GAME_FILE_PLATFORMS[row.platform]) continue;
+    fillDay(row.platform, row.date.getTime());
   }
   for (const row of rows) {
     const start = row.date.getTime() + row.slot * SLOT_MS;
-    if (row.hasTwitch) {
-      twitch.set(start, {
-        viewers: row.twitchViewers,
-        channels: row.twitchChannels,
-        peak: row.twitchPeak,
+    const series = GAME_FILE_PLATFORMS[row.platform];
+    if (series) {
+      platforms[series]!.set(start, {
+        viewers: row.viewers,
+        channels: row.channels,
+        peak: row.peak,
       });
+    } else if (row.platform === "") {
+      peakTotals.set(start, row.peak);
     }
-    if (row.hasKick) {
-      kick.set(start, {
-        viewers: row.kickViewers,
-        channels: row.kickChannels,
-        peak: row.kickPeak,
-      });
-    }
-    peakTotals.set(start, row.peakTotal);
   }
-  return { platforms: { twitch, kick }, peakTotals };
+  return { platforms, peakTotals };
 }
 
 const nextDay = (day: string) =>

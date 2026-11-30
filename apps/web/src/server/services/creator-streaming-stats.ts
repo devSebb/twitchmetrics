@@ -23,6 +23,11 @@ import {
   type StatsWindow,
 } from "@/server/services/streaming-stats";
 import { internalPlatformForStreamHatchet } from "@/server/adapters/streamhatchet";
+import {
+  getCreatorLiveTotalsBatch,
+  isLiveMetricDays,
+  type CreatorLiveTotals,
+} from "@/server/services/streamhatchet/live-metrics";
 
 export type StreamingStats = {
   airTimeSeconds: number | null;
@@ -424,6 +429,24 @@ export async function getStreamingStatsBatch(
     const stats = result.get(creatorId);
     const average = averageSessionAirtime(spans, window);
     if (stats && average) stats.avgAirTimeSeconds = average.meanSeconds;
+  }
+
+  // Stream Hatchet's own totals win, as on the profile tiles (trpc
+  // snapshot.getStreamingStats): one creator, one number in both places.
+  if (isLiveMetricDays(sinceDays)) {
+    const live = await getCreatorLiveTotalsBatch(
+      prisma,
+      creatorProfileIds,
+      sinceDays,
+      window.lastDay,
+    ).catch(() => new Map<string, CreatorLiveTotals>());
+    for (const [creatorId, totals] of live) {
+      const stats = result.get(creatorId);
+      if (!stats) continue;
+      stats.airTimeSeconds = totals.airtimeMinutes * 60;
+      stats.peakViewers = totals.peakViewers;
+      stats.avgViewers = Math.round(totals.avgViewers);
+    }
   }
 
   return result;

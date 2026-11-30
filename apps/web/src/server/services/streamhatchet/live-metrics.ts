@@ -98,9 +98,25 @@ export function creatorTotalsFromRows(
 }
 
 /**
+ * The table's day when it is recent enough to read from: no more than
+ * MAX_LAG_DAYS behind `lastCompleteDay`. Null otherwise, or when nothing has
+ * been imported.
+ */
+export async function getFreshLiveMetricsDate(
+  db: PrismaClient,
+  lastCompleteDay: Date,
+): Promise<Date | null> {
+  const date = await getLiveMetricsDate(db);
+  if (!date) return null;
+  return lastCompleteDay.getTime() - date.getTime() > MAX_LAG_DAYS * DAY_MS
+    ? null
+    : date;
+}
+
+/**
  * Stream Hatchet's totals for a creator over the `days` ending on the file's
- * day, or null: no usable creator row for the profile, not live in the window, or
- * the file is more than MAX_LAG_DAYS behind `lastCompleteDay`.
+ * day, or null: no usable creator row for the profile, not live in the
+ * window, or the file is more than MAX_LAG_DAYS behind `lastCompleteDay`.
  */
 export async function getCreatorLiveTotals(
   db: PrismaClient,
@@ -108,17 +124,41 @@ export async function getCreatorLiveTotals(
   days: LiveMetricDays,
   lastCompleteDay: Date,
 ): Promise<CreatorLiveTotals | null> {
-  const date = await getLiveMetricsDate(db);
-  if (!date) return null;
-  if (lastCompleteDay.getTime() - date.getTime() > MAX_LAG_DAYS * DAY_MS) {
-    return null;
-  }
+  return (
+    (
+      await getCreatorLiveTotalsBatch(
+        db,
+        [creatorProfileId],
+        days,
+        lastCompleteDay,
+      )
+    ).get(creatorProfileId) ?? null
+  );
+}
+
+/** getCreatorLiveTotals for many profiles; those without totals are absent. */
+export async function getCreatorLiveTotalsBatch(
+  db: PrismaClient,
+  creatorProfileIds: string[],
+  days: LiveMetricDays,
+  lastCompleteDay: Date,
+): Promise<Map<string, CreatorLiveTotals>> {
+  const totals = new Map<string, CreatorLiveTotals>();
+  if (creatorProfileIds.length === 0) return totals;
+  const date = await getFreshLiveMetricsDate(db, lastCompleteDay);
+  if (!date) return totals;
   const window = WINDOW_OF_DAYS[days];
   const rows = await db.shLiveMetric.findMany({
-    where: { creatorProfileId, date, level: { in: ["creator", "channel"] } },
+    where: {
+      creatorProfileId: { in: creatorProfileIds },
+      date,
+      level: { in: ["creator", "channel"] },
+    },
   });
-  return creatorTotalsFromRows(
-    rows.map((row) => ({
+  const byProfile = new Map<string, MetricRow[]>();
+  for (const row of rows) {
+    const list = byProfile.get(row.creatorProfileId) ?? [];
+    list.push({
       level: row.level,
       platform: row.platform,
       usable: row[`usable${window}`],
@@ -126,7 +166,12 @@ export async function getCreatorLiveTotals(
       hoursWatched: row[`hoursWatched${window}`],
       avgViewers: row[`avgViewers${window}`],
       peakViewers: row[`peakViewers${window}`],
-    })),
-    date,
-  );
+    });
+    byProfile.set(row.creatorProfileId, list);
+  }
+  for (const [id, list] of byProfile) {
+    const profileTotals = creatorTotalsFromRows(list, date);
+    if (profileTotals) totals.set(id, profileTotals);
+  }
+  return totals;
 }

@@ -1236,6 +1236,9 @@ model ShLiveMetric {
   globalAirtimeMinutes90d Int   @default(0)
 
   updatedAt DateTime @default(now()) @updatedAt
+  // Four partial indexes for the /creators order exist only in SQL
+  // (migration 20261130000000_sh_live_metric_ranking_indexes): never let
+  // `prisma migrate dev` drop them.
 
   @@unique([date, level, platform, platformUserId, contactId])
   @@index([creatorProfileId, level])

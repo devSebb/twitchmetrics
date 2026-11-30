@@ -3,6 +3,7 @@ import { db } from "@/server/db";
 import { getLastCompleteStatsDay } from "@/server/services/creator-streaming-stats";
 import { DISCOVERABLE_CREATOR_SQL } from "@/server/services/creator-visibility";
 import { streamHatchetNamesForGame } from "@/server/services/streamhatchet/game-names";
+import { getFreshLiveMetricsDate } from "@/server/services/streamhatchet/live-metrics";
 
 /**
  * Viewership ranking for /creators (sort=viewership | sort=peak).
@@ -31,6 +32,12 @@ import { streamHatchetNamesForGame } from "@/server/services/streamhatchet/game-
  * Game-filtered rankings use ChannelGameDailyRollup, one branch per spelling
  * SH used for the game (streamHatchetNamesForGame), i.e. "creators who
  * streamed this game recently".
+ *
+ * Without a game filter the order comes from Stream Hatchet's own 30-day
+ * totals (ShLiveMetric, the table behind the profile tiles) while that table
+ * is fresh: a platform tab ranks its channel rows, the all-platforms tab its
+ * creator rows, merged with the rollup ranking above for the creators who
+ * have no usable creator row. Scores are the figures the list shows.
  */
 
 export type ViewershipSort = "viewership" | "peak";
@@ -74,6 +81,19 @@ export async function getViewershipRankedIds(opts: {
   if (shPlatforms.length === 0) return [];
 
   const latest = await getLastCompleteStatsDay();
+
+  const liveDate = opts.gameId
+    ? null
+    : await getFreshLiveMetricsDate(db, latest).catch(() => null);
+  if (liveDate && opts.platform) {
+    return rankChannelRows({
+      sort: opts.sort,
+      shPlatform: shPlatforms[0] as string,
+      date: liveDate,
+      take: opts.take,
+      skip: opts.skip,
+    });
+  }
 
   const dates: string[] = [];
   for (let i = 0; i < CREATOR_RANKING_WINDOW_DAYS; i += 1) {
@@ -162,6 +182,18 @@ export async function getViewershipRankedIds(opts: {
       FROM "CreatorDailyRollup" r
       WHERE r."creatorProfileId" IN (
               SELECT DISTINCT c."creatorProfileId" FROM candidates c
+              ${
+                // Creators with Stream Hatchet's own totals are ranked from
+                // those. Left out here, before their rollups are read: that
+                // is most of the candidates.
+                liveDate
+                  ? Prisma.sql`WHERE NOT EXISTS (
+                      SELECT 1 FROM "ShLiveMetric" m
+                      WHERE m."creatorProfileId" = c."creatorProfileId"
+                        AND m.level = 'creator' AND m.date = ${liveDate}::date
+                        AND m."usable30d")`
+                  : Prisma.empty
+              }
             )
         AND r.date BETWEEN ${dates[dates.length - 1]}::date AND ${dates[0]}::date
       GROUP BY r."creatorProfileId"`
@@ -170,20 +202,123 @@ export async function getViewershipRankedIds(opts: {
       FROM candidates c
       GROUP BY c."creatorProfileId"`;
 
-  const rows = await db.$queryRaw<Array<{ id: string }>>(Prisma.sql`
+  // With the live totals the two rankings are merged below, so this one
+  // gives its whole top (skip + take) with scores.
+  const rows = await db.$queryRaw<ScoredId[]>(Prisma.sql`
     WITH candidates AS (
       ${Prisma.join(branches, " UNION ALL ")}
     ),
     ranked AS (${ranked})
-    SELECT cp.id
+    SELECT cp.id, r.score::float8 AS score, r.mw::float8 AS mw
     FROM ranked r
     JOIN "CreatorProfile" cp ON cp.id = r.id
     WHERE ${DISCOVERABLE_CREATOR_SQL}
       AND r.score IS NOT NULL
     ORDER BY r.score DESC, r.mw DESC NULLS LAST
+    LIMIT ${liveDate ? opts.skip + opts.take : opts.take}
+    OFFSET ${liveDate ? 0 : opts.skip}
+  `);
+  if (!liveDate) return rows.map((row) => row.id);
+
+  const live = await rankCreatorRows({
+    sort: opts.sort,
+    date: liveDate,
+    limit: opts.skip + opts.take,
+  });
+  return mergeRanked(live, rows)
+    .slice(opts.skip, opts.skip + opts.take)
+    .map((row) => row.id);
+}
+
+type ScoredId = { id: string; score: number; mw: number | null };
+
+/** Two rankings of different creators as one, best score first. */
+export function mergeRanked(a: ScoredId[], b: ScoredId[]): ScoredId[] {
+  return [...a, ...b].sort(
+    (x, y) => y.score - x.score || (y.mw ?? 0) - (x.mw ?? 0),
+  );
+}
+
+/** The all-platforms order from Stream Hatchet's creator rows. */
+async function rankCreatorRows(opts: {
+  sort: ViewershipSort;
+  date: Date;
+  limit: number;
+}): Promise<ScoredId[]> {
+  // Each branch reads one partial index in order (migration
+  // 20261130000000_sh_live_metric_ranking_indexes): keep the WHERE as it is.
+  return opts.sort === "peak"
+    ? db.$queryRaw<ScoredId[]>(Prisma.sql`
+        SELECT cp.id, m."peakViewers30d"::float8 AS score,
+               m."hoursWatched30d" * 60 AS mw
+        FROM "ShLiveMetric" m
+        JOIN "CreatorProfile" cp ON cp.id = m."creatorProfileId"
+        WHERE m.date = ${opts.date}::date AND m.level = 'creator'
+          AND m."usable30d" AND ${DISCOVERABLE_CREATOR_SQL}
+        ORDER BY m."peakViewers30d" DESC
+        LIMIT ${opts.limit}`)
+    : db.$queryRaw<ScoredId[]>(Prisma.sql`
+        SELECT cp.id, m."avgViewers30d" AS score,
+               m."hoursWatched30d" * 60 AS mw
+        FROM "ShLiveMetric" m
+        JOIN "CreatorProfile" cp ON cp.id = m."creatorProfileId"
+        WHERE m.date = ${opts.date}::date AND m.level = 'creator'
+          AND m."usable30d"
+          AND m."airtimeMinutes30d" >= ${AVG_MIN_AIRTIME_MINUTES}
+          AND ${DISCOVERABLE_CREATOR_SQL}
+        ORDER BY m."avgViewers30d" DESC
+        LIMIT ${opts.limit}`);
+}
+
+/**
+ * A platform tab's order from Stream Hatchet's channel rows. A creator with
+ * two channels on the platform ranks by both: the higher peak, the hours
+ * watched of both over their airtime.
+ */
+async function rankChannelRows(opts: {
+  sort: ViewershipSort;
+  shPlatform: string;
+  date: Date;
+  take: number;
+  skip: number;
+}): Promise<string[]> {
+  const limit = opts.skip + opts.take + CANDIDATE_SLACK;
+  const candidates =
+    opts.sort === "peak"
+      ? Prisma.sql`
+        SELECT "creatorProfileId" AS id, "hoursWatched30d" AS h,
+               "airtimeMinutes30d" AS air, "peakViewers30d" AS pk
+        FROM "ShLiveMetric"
+        WHERE date = ${opts.date}::date AND level = 'channel'
+          AND platform = ${opts.shPlatform}
+        ORDER BY "peakViewers30d" DESC
+        LIMIT ${limit}`
+      : Prisma.sql`
+        SELECT "creatorProfileId" AS id, "hoursWatched30d" AS h,
+               "airtimeMinutes30d" AS air, "peakViewers30d" AS pk
+        FROM "ShLiveMetric"
+        WHERE date = ${opts.date}::date AND level = 'channel'
+          AND platform = ${opts.shPlatform}
+          AND "airtimeMinutes30d" >= ${AVG_MIN_AIRTIME_MINUTES}
+        ORDER BY "avgViewers30d" DESC
+        LIMIT ${limit}`;
+  const score =
+    opts.sort === "peak"
+      ? Prisma.sql`MAX(c.pk)::float8`
+      : Prisma.sql`SUM(c.h) * 60 / NULLIF(SUM(c.air), 0)`;
+  const rows = await db.$queryRaw<Array<{ id: string }>>(Prisma.sql`
+    WITH candidates AS (${candidates}),
+    ranked AS (
+      SELECT c.id, ${score} AS score, SUM(c.h) AS h
+      FROM candidates c GROUP BY c.id
+    )
+    SELECT cp.id
+    FROM ranked r
+    JOIN "CreatorProfile" cp ON cp.id = r.id
+    WHERE ${DISCOVERABLE_CREATOR_SQL} AND r.score IS NOT NULL
+    ORDER BY r.score DESC, r.h DESC NULLS LAST
     LIMIT ${opts.take} OFFSET ${opts.skip}
   `);
-
   return rows.map((row) => row.id);
 }
 
