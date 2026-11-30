@@ -1,9 +1,16 @@
 /**
  * Builds the published rankings (/rankings) into RankingEntry.
  *
- * Runs once a day, after the daily rollups (sh-daily-sessions.yml). Every
- * ranking covers the last 30 complete UTC days and stores each row's place in
- * the 30 days before, which is what the "vs last month" column shows.
+ * Runs after the daily rollups (sh-daily-sessions.yml) and again after Stream
+ * Hatchet's 30-day totals are imported (sh-live-metrics.yml). Every ranking
+ * covers 30 complete UTC days.
+ *
+ * The viewership rankings read Stream Hatchet's own 30-day totals
+ * (ShLiveMetric, the table behind the profile tiles and the /creators lists),
+ * so a creator's place agrees with the figures on their profile. That file
+ * has no "30 days before", so these rankings store no previous place and the
+ * page shows no change column for them (decided 2026-11-29). The follower,
+ * category and game rankings still store one.
  *
  * WHAT IT WRITES (kind / scope / metric):
  *   creator  all-platforms|twitch|youtube|kick   most-watched, average-viewers,
@@ -17,7 +24,12 @@
  * apps/web/src/lib/rankings.ts):
  *   - Only listed, unmerged profiles that streamed inside the window are
  *     ranked, on every ranking including the follower ones.
- *   - all-platforms uses CreatorDailyRollup, so a simulcast counts once.
+ *   - all-platforms uses Stream Hatchet's creator row (a simulcast's airtime
+ *     counts once, the peak is every platform's viewers at the same moment);
+ *     a creator without a usable one is ranked from CreatorDailyRollup.
+ *   - A platform ranking adds up the creator's channel rows on it.
+ *   - When ShLiveMetric is more than LIVE_MAX_LAG_DAYS from the rollups' last
+ *     day, everything is ranked from the rollups, as before 2026-11-29.
  *   - average-viewers needs AVG_MIN_AIRTIME_MINUTES on air in the window, so
  *     one short stream cannot top the list.
  *   - fastest-growing is followers gained in 30 days, from CreatorGrowthRollup.
@@ -57,6 +69,8 @@ const WINDOW_DAYS = 30;
 const DEPTH = 100;
 /** How far down last period's ranking a row is looked up before it is "New". */
 const PREVIOUS_DEPTH = 500;
+/** As apps/web/src/server/services/streamhatchet/live-metrics.ts. */
+const LIVE_MAX_LAG_DAYS = 2;
 const AVG_MIN_AIRTIME_MINUTES = 600;
 /** Games that get a "top creators in <game>" ranking, by hours watched. */
 const GAME_RANKING_COUNT = 100;
@@ -128,10 +142,39 @@ const ELIGIBLE = Prisma.sql`
   AND cp.slug <> ALL(${excludedSlugs}::text[])
 `;
 
-/** Last complete day with creator rollups, never today (UTC). */
-async function resolveWindowEnd(): Promise<Date> {
+/**
+ * The 30 days a run covers. `live`: they end on the day ShLiveMetric holds,
+ * so the viewership figures come from it.
+ */
+type RankingWindow = { start: Date; end: Date; live: boolean };
+
+function windowEnding(end: Date, live: boolean): RankingWindow {
+  return { start: addDays(end, -(WINDOW_DAYS - 1)), end, live };
+}
+
+/** The day ShLiveMetric holds in full: its newest completed import. */
+async function liveMetricsDate(): Promise<Date | null> {
+  const row = await prisma.streamHatchetSourceObject.findFirst({
+    where: { dataset: "live_metrics", status: "completed" },
+    orderBy: { partitionDate: "desc" },
+    select: { partitionDate: true },
+  });
+  return row?.partitionDate ?? null;
+}
+
+/**
+ * Stream Hatchet's totals end on their own day, about three hours behind the
+ * rollups, so the run takes that day while it is close to the rollups' last
+ * complete one (never today, UTC). Otherwise the rollups' day, read from the
+ * rollups alone.
+ */
+async function resolveWindow(): Promise<RankingWindow> {
+  const liveDate = await liveMetricsDate();
   const override = argValue("--end-date");
-  if (override) return new Date(`${override}T00:00:00Z`);
+  if (override) {
+    const end = new Date(`${override}T00:00:00Z`);
+    return windowEnding(end, liveDate?.getTime() === end.getTime());
+  }
   const yesterday = addDays(new Date(`${isoDay(new Date())}T00:00:00Z`), -1);
   const rows = await prisma.$queryRaw<{ d: Date | null }[]>(Prisma.sql`
     SELECT MAX(date) AS d FROM "CreatorDailyRollup"
@@ -139,19 +182,63 @@ async function resolveWindowEnd(): Promise<Date> {
   `);
   const latest = rows[0]?.d;
   if (!latest) throw new Error("CreatorDailyRollup is empty");
-  return latest;
+  const lagDays = liveDate
+    ? Math.abs(latest.getTime() - liveDate.getTime()) / 86_400_000
+    : Infinity;
+  return liveDate && lagDays <= LIVE_MAX_LAG_DAYS
+    ? windowEnding(liveDate, true)
+    : windowEnding(latest, false);
 }
 
-/** Per-creator totals over a window, for one scope. */
-function streamAggregate(scope: string, start: Date, end: Date): Prisma.Sql {
+/**
+ * Per-creator totals over a window for one scope, optionally for named
+ * creators only.
+ */
+function streamAggregate(
+  scope: string,
+  window: RankingWindow,
+  ids?: string[],
+): Prisma.Sql {
+  const day = isoDay(window.end);
+  const between = Prisma.sql`BETWEEN ${isoDay(window.start)}::date AND ${day}::date`;
+  const only = (column: Prisma.Sql) =>
+    ids ? Prisma.sql`AND ${column} = ANY(${ids}::uuid[])` : Prisma.empty;
+  const rollups = (extra: Prisma.Sql) => Prisma.sql`
+    SELECT r."creatorProfileId" AS id,
+           SUM(r."minutesWatched")::float8 AS mw,
+           SUM(r."uniqueAirtimeMinutes")::float8 AS air,
+           MAX(r."peakViewers") AS pk
+    FROM "CreatorDailyRollup" r
+    WHERE r.date ${between} ${only(Prisma.sql`r."creatorProfileId"`)} ${extra}
+    GROUP BY 1
+  `;
   if (scope === "all-platforms") {
+    if (!window.live) return rollups(Prisma.empty);
     return Prisma.sql`
-      SELECT r."creatorProfileId" AS id,
-             SUM(r."minutesWatched")::float8 AS mw,
-             SUM(r."uniqueAirtimeMinutes")::float8 AS air,
-             MAX(r."peakViewers") AS pk
-      FROM "CreatorDailyRollup" r
-      WHERE r.date BETWEEN ${isoDay(start)}::date AND ${isoDay(end)}::date
+      SELECT m."creatorProfileId" AS id,
+             (m."hoursWatched30d" * 60)::float8 AS mw,
+             m."airtimeMinutes30d"::float8 AS air,
+             m."peakViewers30d" AS pk
+      FROM "ShLiveMetric" m
+      WHERE m.date = ${day}::date AND m.level = 'creator' AND m."usable30d"
+        ${only(Prisma.sql`m."creatorProfileId"`)}
+      UNION ALL
+      ${rollups(Prisma.sql`AND NOT EXISTS (
+        SELECT 1 FROM "ShLiveMetric" m
+        WHERE m."creatorProfileId" = r."creatorProfileId"
+          AND m.date = ${day}::date AND m.level = 'creator' AND m."usable30d")`)}
+    `;
+  }
+  if (window.live) {
+    return Prisma.sql`
+      SELECT m."creatorProfileId" AS id,
+             (SUM(m."hoursWatched30d") * 60)::float8 AS mw,
+             SUM(m."airtimeMinutes30d")::float8 AS air,
+             MAX(m."peakViewers30d") AS pk
+      FROM "ShLiveMetric" m
+      WHERE m.date = ${day}::date AND m.level = 'channel'
+        AND m.platform = ${SH_PLATFORM[scope]}
+        ${only(Prisma.sql`m."creatorProfileId"`)}
       GROUP BY 1
     `;
   }
@@ -163,8 +250,9 @@ function streamAggregate(scope: string, start: Date, end: Date): Prisma.Sql {
     FROM "ChannelDailyRollup" r
     WHERE r.source = 'streamhatchet'
       AND r.platform = ${SH_PLATFORM[scope]}
-      AND r.date BETWEEN ${isoDay(start)}::date AND ${isoDay(end)}::date
+      AND r.date ${between}
       AND r."creatorProfileId" IS NOT NULL
+      ${only(Prisma.sql`r."creatorProfileId"`)}
     GROUP BY 1
   `;
 }
@@ -172,12 +260,11 @@ function streamAggregate(scope: string, start: Date, end: Date): Prisma.Sql {
 /** The top `depth` of the three viewership rankings for one scope and window. */
 async function rankStreams(
   scope: string,
-  start: Date,
-  end: Date,
+  window: RankingWindow,
   depth: number,
 ): Promise<Map<string, RankedStream[]>> {
   const rows = await prisma.$queryRaw<RankedStream[]>(Prisma.sql`
-    WITH agg AS MATERIALIZED (${streamAggregate(scope, start, end)}),
+    WITH agg AS MATERIALIZED (${streamAggregate(scope, window)}),
     elig AS MATERIALIZED (
       SELECT a.id, a.mw, a.air, a.pk
       FROM agg a JOIN "CreatorProfile" cp ON cp.id = a.id
@@ -221,37 +308,16 @@ function streamValue(metric: string, row: StreamRow): number {
 async function streamStatsFor(
   scope: string,
   ids: string[],
-  start: Date,
-  end: Date,
+  window: RankingWindow,
 ): Promise<Map<string, StreamRow>> {
   const stats = new Map<string, StreamRow>();
   // Instagram, TikTok and X have no streams of their own: show the creator's
   // streaming across every platform there.
   const source = SH_PLATFORM[scope] ? scope : "all-platforms";
   for (let i = 0; i < ids.length; i += 500) {
-    const chunk = ids.slice(i, i + 500);
-    const inner =
-      source === "all-platforms"
-        ? Prisma.sql`
-          SELECT r."creatorProfileId" AS id,
-                 SUM(r."minutesWatched")::float8 AS mw,
-                 SUM(r."uniqueAirtimeMinutes")::float8 AS air,
-                 MAX(r."peakViewers") AS pk
-          FROM "CreatorDailyRollup" r
-          WHERE r."creatorProfileId" = ANY(${chunk}::uuid[])
-            AND r.date BETWEEN ${isoDay(start)}::date AND ${isoDay(end)}::date
-          GROUP BY 1`
-        : Prisma.sql`
-          SELECT r."creatorProfileId" AS id,
-                 SUM(r."minutesWatched")::float8 AS mw,
-                 SUM(r."airtimeMinutes")::float8 AS air,
-                 MAX(r."peakViewers") AS pk
-          FROM "ChannelDailyRollup" r
-          WHERE r."creatorProfileId" = ANY(${chunk}::uuid[])
-            AND r.platform = ${SH_PLATFORM[source]}
-            AND r.date BETWEEN ${isoDay(start)}::date AND ${isoDay(end)}::date
-          GROUP BY 1`;
-    const rows = await prisma.$queryRaw<StreamRow[]>(inner);
+    const rows = await prisma.$queryRaw<StreamRow[]>(
+      streamAggregate(source, window, ids.slice(i, i + 500)),
+    );
     for (const row of rows) stats.set(row.id, row);
   }
   return stats;
@@ -425,29 +491,21 @@ async function storedPrevious(
 }
 
 async function buildCreatorRankings(
-  end: Date,
+  window: RankingWindow,
   entries: Entry[],
 ): Promise<void> {
-  const start = addDays(end, -(WINDOW_DAYS - 1));
+  const { start, end } = window;
   const previousEnd = addDays(start, -1);
-  const previousStart = addDays(previousEnd, -(WINDOW_DAYS - 1));
   const base = { kind: "creator", windowEnd: end, windowDays: WINDOW_DAYS };
 
   for (const scope of STREAM_SCOPES) {
-    const [current, previous] = [
-      await rankStreams(scope, start, end, DEPTH),
-      await rankStreams(scope, previousStart, previousEnd, PREVIOUS_DEPTH),
-    ];
+    const current = await rankStreams(scope, window, DEPTH);
     const ids = [
       ...new Set([...current.values()].flatMap((l) => l.map((r) => r.id))),
     ];
     const follow = await followerInfoFor(scope, ids);
     for (const [metric, rows] of current) {
-      const before = new Map(
-        (previous.get(metric) ?? []).map((row) => [row.id, row]),
-      );
       for (const row of rows) {
-        const prior = before.get(row.id);
         entries.push({
           ...base,
           scope,
@@ -455,9 +513,10 @@ async function buildCreatorRankings(
           rank: row.rk,
           creatorProfileId: row.id,
           value: streamValue(metric, row),
-          previousRank: prior?.rk ?? null,
-          previousValue: prior ? streamValue(metric, prior) : null,
-          hasPrevious: before.size > 0,
+          // No previous place: see the header.
+          previousRank: null,
+          previousValue: null,
+          hasPrevious: false,
           stats: creatorStats(row, follow.get(row.id)),
         });
       }
@@ -482,8 +541,7 @@ async function buildCreatorRankings(
     const streams = await streamStatsFor(
       scope,
       top.map((row) => row.id),
-      start,
-      end,
+      window,
     );
     top.forEach((row, index) => {
       const info = follow.get(row.id);
@@ -509,7 +567,7 @@ async function buildCreatorRankings(
     const ids = top.map((row) => row.id);
     const [follow, streams, before] = [
       await followerInfoFor(scope, ids),
-      await streamStatsFor(scope, ids, start, end),
+      await streamStatsFor(scope, ids, window),
       // No table holds last period's gains, so movement appears once this
       // worker has been writing for WINDOW_DAYS.
       await storedPrevious(
@@ -843,16 +901,18 @@ async function writeEntries(end: Date, entries: Entry[]) {
 }
 
 async function main() {
-  const end = await resolveWindowEnd();
+  const window = await resolveWindow();
+  const { end } = window;
   log("start", {
     mode: WRITE ? "write" : "dry-run",
     windowEnd: isoDay(end),
+    viewership: window.live ? "ShLiveMetric" : "rollups",
     windowDays: WINDOW_DAYS,
     excluded: excludedSlugs,
   });
 
   const entries: Entry[] = [];
-  await buildCreatorRankings(end, entries);
+  await buildCreatorRankings(window, entries);
   await buildCategoryAndGameRankings(end, entries);
 
   await printPreview(entries);

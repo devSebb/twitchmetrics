@@ -134,9 +134,10 @@ jobs:
           npx tsx workers/streamhatchet-ingest.ts --creator-rollups-only \
             --platform twitch --days "$DAYS" --write
 
-      # After every rollup: each ranking is the last 30 complete days against
-      # the 30 before. Replaces the day's rows in one transaction, so a failed
-      # run leaves yesterday's rankings on the site.
+      # After every rollup. Each ranking covers 30 complete days; the
+      # viewership ones end on the day sh-live-metrics.yml last imported, which
+      # rebuilds them again once it has the new day. Replaces the day's rows
+      # in one transaction, so a failed run leaves the last rankings up.
       - name: Build rankings
         run: npx tsx workers/build-rankings.ts --write
 

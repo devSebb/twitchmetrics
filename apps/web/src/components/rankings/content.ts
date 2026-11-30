@@ -211,7 +211,9 @@ function creatorMethodology(
     );
   } else if (metric === "peak-viewers") {
     lines.push(
-      "Peak viewers is the highest number of people watching a creator at one moment, on a single platform.",
+      scope === "all-platforms"
+        ? "Peak viewers is the highest number of people watching a creator at one moment. For a creator live on several platforms at once, their viewers are added together."
+        : `Peak viewers is the highest number of people watching a creator at one moment on ${scopeLabel(scope)}.`,
     );
   } else if (metric === "fastest-growing") {
     lines.push(

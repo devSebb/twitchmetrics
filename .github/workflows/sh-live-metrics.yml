@@ -71,3 +71,9 @@ jobs:
       - name: Import the latest day
         run: |
           npx tsx workers/streamhatchet-live-metrics.ts --profile "" $MODE_FLAGS
+
+      # The viewership rankings read the table this just replaced. Without
+      # this they would stay a day behind until tomorrow's daily import.
+      - name: Build rankings
+        if: ${{ !inputs.dry_run }}
+        run: npx tsx workers/build-rankings.ts --write
