@@ -19,8 +19,9 @@ import type { PrismaClient } from "@twitchmetrics/database";
  * 3. The reading before, for up to an hour: Kick's hourly reading covers its
  *    hour, and one missed run doesn't dent the total.
  * 4. Zero, when Stream Hatchet's call for the slot kept every game and
- *    didn't list this one: nobody was streaming it there. Without this a
- *    game streamed two hours a day would average only those two hours.
+ *    didn't list this one: nobody was streaming it there. The charts draw
+ *    the zero; the average viewers figure leaves the time not live out, as
+ *    Stream Hatchet BI does (summarizeGameSeries).
  *
  * A day our readings mostly failed (the scheduler outage of 2026-11-17 to
  * 19) has its missing viewer slots set to Stream Hatchet's average for that
@@ -86,6 +87,11 @@ export type GameSeries = {
   peaks?: Partial<Record<SeriesPlatform, Values>>;
   /** The highest minute of those platforms together, per slot. */
   peakTotals?: Values;
+  /**
+   * Per platform, the minutes of each slot the game was live, where the slot
+   * comes from the per-minute game file; null where it is a reading.
+   */
+  liveMinutes?: Partial<Record<SeriesPlatform, Values>>;
 };
 
 export type SlotRun = [first: number, last: number];
@@ -303,6 +309,8 @@ export type GameFileSlot = {
   channels: number;
   /** Highest minute of the slot. */
   peak: number;
+  /** Minutes of the slot with viewers. */
+  liveMinutes: number;
 };
 
 export type GameFileSlots = {
@@ -328,6 +336,7 @@ export function applyGameFile(
   const viewers = { ...series.viewers };
   const channels = { ...series.channels };
   const peaks: NonNullable<GameSeries["peaks"]> = {};
+  const liveMinutes: NonNullable<GameSeries["liveMinutes"]> = {};
   let covered = false;
 
   for (const platform of SERIES_PLATFORMS) {
@@ -340,6 +349,7 @@ export function applyGameFile(
       channels[platform]?.slice() ??
       new Array<number | null>(slotStarts.length).fill(null);
     const peakValues = new Array<number | null>(slotStarts.length).fill(null);
+    const liveValues = new Array<number | null>(slotStarts.length).fill(null);
     let any = false;
     slotStarts.forEach((start, index) => {
       const value = slots.get(start);
@@ -347,6 +357,7 @@ export function applyGameFile(
       viewerValues[index] = Math.round(value.viewers);
       channelValues[index] = Math.round(value.channels);
       peakValues[index] = value.peak;
+      liveValues[index] = value.liveMinutes;
       any = true;
     });
     if (!any) continue;
@@ -354,6 +365,7 @@ export function applyGameFile(
     viewers[platform] = viewerValues;
     channels[platform] = channelValues;
     peaks[platform] = peakValues;
+    liveMinutes[platform] = liveValues;
   }
   if (!covered) return series;
   return {
@@ -361,6 +373,7 @@ export function applyGameFile(
     viewers,
     channels,
     peaks,
+    liveMinutes,
     peakTotals: slotStarts.map((start) => file.peakTotals.get(start) ?? null),
   };
 }
@@ -442,8 +455,16 @@ export type PlatformFigure = {
 export type SeriesFigures = { rows: PlatformFigure[]; total: number };
 
 export type GameSeriesSummary = {
-  /** Average over the window per platform; the total is their sum. */
+  /**
+   * Average viewers per platform while the game was live there, as Stream
+   * Hatchet BI's Average CCV: watch time over live time, not over the whole
+   * window. The same for a game that is always live; for one live a few hours
+   * a week the window's mean reads several times lower (Kings League on
+   * Twitch: 2.6K against BI's 12K, BI check 2026-11-30). The total is the
+   * platforms' sum.
+   */
   avgViewers: SeriesFigures;
+  /** Mean over the window per platform; the total is their sum. */
   avgChannels: SeriesFigures;
   /**
    * Highest slot per platform in the window's last 24 hours. The total is the
@@ -465,6 +486,26 @@ function mean(values: Values): number | null {
     count++;
   }
   return count > 0 ? Math.round(sum / count) : null;
+}
+
+const SLOT_MINUTES = SLOT_MS / 60_000;
+
+/**
+ * Viewers averaged over the minutes live. A slot from the per-minute file
+ * knows its live minutes; a reading with viewers counts as a whole slot.
+ */
+function liveMean(values: Values, liveMinutes?: Values): number | null {
+  let watched = 0;
+  let live = 0;
+  let any = false;
+  values.forEach((value, index) => {
+    if (value === null) return;
+    any = true;
+    watched += value * SLOT_MINUTES;
+    live += liveMinutes?.[index] ?? (value > 0 ? SLOT_MINUTES : 0);
+  });
+  if (!any) return null;
+  return live > 0 ? Math.round(watched / live) : 0;
 }
 
 /** Each slot's sum over the platforms that have a value; null when none has. */
@@ -509,11 +550,16 @@ export function summarizeGameSeries(series: GameSeries): GameSeriesSummary {
 
   const averages = (
     columns: Partial<Record<SeriesPlatform, Values>>,
+    whileLive = false,
   ): SeriesFigures => {
     const rows: PlatformFigure[] = [];
     for (const platform of SERIES_PLATFORMS) {
       const values = columns[platform];
-      const value = values ? mean(values) : null;
+      const value = !values
+        ? null
+        : whileLive
+          ? liveMean(values, series.liveMinutes?.[platform])
+          : mean(values);
       if (!values || value === null) continue;
       const firstIndex = values.findIndex((entry) => entry !== null);
       rows.push({
@@ -553,7 +599,7 @@ export function summarizeGameSeries(series: GameSeries): GameSeriesSummary {
   });
 
   return {
-    avgViewers: averages(series.viewers),
+    avgViewers: averages(series.viewers, true),
     avgChannels: averages(series.channels),
     peakViewers24h: { rows: peakRows, total: highest(totals, dayStart) },
     peakViewers: highest(totals),

@@ -16,10 +16,12 @@
  * Kept in ShLiveMetric, the newest day only:
  *   - a channel row for every Twitch, Kick and YouTube channel we hold that
  *     was live in the 90 days;
- *   - a creator row where Stream Hatchet's contact and our profile are the
- *     same creator (SAME_CREATOR_SHARE), flagged per window. Where they are
- *     not, the row describes other channels than the profile's and readers
- *     keep their own figures.
+ *   - the creator row of every contact, on the profile that holds most of
+ *     the contact's watch time: the figures Stream Hatchet BI shows for that
+ *     creator, also where the contact groups other channels than the profile
+ *     does (BI check 2026-11-30: a rule that hid those rows left 50 of 53
+ *     such creators away from BI, while the row itself was within 3 % of BI
+ *     on 40 of 46). The usable flags are always true.
  * Platform rows are not kept: nothing reads them yet.
  *
  * The day lands at about 07:35 UTC for the day before. Stream Hatchet keeps
@@ -62,15 +64,6 @@ const DATASET = "live_metrics";
 const INSERT_BATCH = 2000;
 const DB_MAX_RETRIES = 5;
 const WINDOWS = ["7d", "30d", "90d"] as const;
-/**
- * A contact and a profile are the same creator in a window when the profile
- * holds this share of the contact's hours watched and the contact supplies
- * this share of the profile's. Not 1: Stream Hatchet's contacts carry stray
- * channels we do not hold (Kai Cenat's holds two small Kick channels, 16 h at
- * 6 viewers in 90 days) and BI's creator figures include them.
- */
-const SAME_CREATOR_SHARE = 0.95;
-
 /** Stream Hatchet's profile types we show, as its platform codes. */
 const PLATFORM_OF_TYPE = {
   TwitchProfile: "twitch",
@@ -286,13 +279,14 @@ function buildDay(
     CREATE TEMP TABLE profile_hours AS
       SELECT pid, ${WINDOWS.map((w) => `sum(hours_watched_${w}) AS all_${w}`).join(", ")}
       FROM ch WHERE pid IS NOT NULL AND copy = 1 GROUP BY 1;
-    CREATE TEMP TABLE usable AS
-      SELECT k.contact_id, k.pid, ${WINDOWS.map(
-        (w) => `
-        (k.own_${w} > 0 AND k.own_${w} >= ${SAME_CREATOR_SHARE} * k.all_${w}
-          AND k.own_${w} >= ${SAME_CREATOR_SHARE} * p.all_${w}) AS usable_${w}`,
-      ).join(",")}
-      FROM contact_hours k JOIN profile_hours p ON p.pid = k.pid;
+    -- One creator row per profile: of the contacts whose main profile it is,
+    -- the one with most watch time on it.
+    CREATE TEMP TABLE shown AS
+      SELECT contact_id, pid FROM (
+        SELECT contact_id, pid, row_number() OVER (
+          PARTITION BY pid ORDER BY own_90d DESC, all_90d DESC, contact_id) AS n
+        FROM contact_hours)
+      WHERE n = 1;
 
     CREATE TEMP TABLE keep AS
       SELECT 'channel' AS level, c.contact_id AS "contactId", c.platform,
@@ -302,9 +296,9 @@ function buildDay(
       WHERE c.pid IS NOT NULL AND c.platform IS NOT NULL AND c.copy = 1
       UNION ALL
       SELECT 'creator', r.contact_id, '', '', NULL, u.pid,
-        u.usable_7d, u.usable_30d, u.usable_90d, ${numbers("r")}
-      FROM f r JOIN usable u ON u.contact_id = r.contact_id
-      WHERE r.level = 'creator' AND (u.usable_7d OR u.usable_30d OR u.usable_90d);
+        true, true, true, ${numbers("r")}
+      FROM f r JOIN shown u ON u.contact_id = r.contact_id
+      WHERE r.level = 'creator';
 
     COPY keep TO '${dir}/rows.jsonl' (FORMAT json);
 

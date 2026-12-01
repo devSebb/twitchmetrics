@@ -1190,8 +1190,8 @@ model ShChannelDaily {
 }
 
 /// Stream Hatchet's 7, 30 and 90-day totals (workers/streamhatchet-live-metrics.ts),
-/// the newest day only. A channel row per channel we hold; a creator row where
-/// Stream Hatchet's contact and our profile are the same creator. On a creator
+/// the newest day only. A channel row per channel we hold; a contact's creator
+/// row on the profile that holds most of its watch time. On a creator
 /// row airtime counts a simulcast once (globalAirtimeMinutes is the plain sum)
 /// and the peak is the platforms' viewers at the same moment, as in Stream
 /// Hatchet BI.
@@ -1211,8 +1211,8 @@ model ShLiveMetric {
   platformUserId   String  @default("")
   username         String?
 
-  /// Creator rows: whether the contact and the profile are the same creator
-  /// in that window. Always true on channel rows.
+  /// Always true (until 2026-11-30 a creator row was flagged per window where
+  /// the contact and the profile held the same channels).
   usable7d  Boolean @default(false)
   usable30d Boolean @default(false)
   usable90d Boolean @default(false)

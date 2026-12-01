@@ -4,9 +4,11 @@
  * creator. Airtime counts a simulcast once and the peak is the platforms'
  * viewers at the same moment, which daily rows cannot give.
  *
- * A creator row is usable in a window only where Stream Hatchet's contact and
- * the profile are the same creator in it (the importer's SAME_CREATOR_SHARE);
- * readers keep their own figures for the others.
+ * A profile has the creator row of the Stream Hatchet contact whose watch time
+ * sits mostly on it, whatever other channels the contact groups: BI shows
+ * that creator with those figures. A second profile of the same contact has
+ * no creator row and readers keep their own figures for it. The usable flags
+ * are always true since 2026-11-30.
  */
 import type { Platform, PrismaClient } from "@twitchmetrics/database";
 import { internalPlatformForStreamHatchet } from "@/server/services/streamhatchet-identity";

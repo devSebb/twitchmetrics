@@ -91,7 +91,8 @@ async function loadGameFileSlots(
   if (names.all.length === 0) return empty;
 
   // Platform rows ('' = all platforms together, for the combined peak): the
-  // highest minute of the slot, and for a platform its mean over the slot.
+  // highest minute of the slot, and for a platform its mean over the slot and
+  // the minutes of it the game was live.
   const rows = await prisma.$queryRaw<
     {
       platform: string;
@@ -100,6 +101,7 @@ async function loadGameFileSlots(
       viewers: number;
       channels: number;
       peak: number;
+      live: number;
     }[]
   >(Prisma.sql`
     WITH per AS (
@@ -120,11 +122,12 @@ async function loadGameFileSlots(
     SELECT platform, date, (minute / ${SLOT_MINUTES}::int)::int AS slot,
            (sum(v) / ${SLOT_MINUTES}::float8)::float8 AS viewers,
            (sum(c) / ${SLOT_MINUTES}::float8)::float8 AS channels,
-           max(v)::float8 AS peak
+           max(v)::float8 AS peak,
+           (count(*) FILTER (WHERE v > 0))::int AS live
     FROM per GROUP BY 1, 2, 3
     UNION ALL
     SELECT '' AS platform, date, (minute / ${SLOT_MINUTES}::int)::int AS slot,
-           0::float8, 0::float8, max(v)::float8
+           0::float8, 0::float8, max(v)::float8, 0
     FROM together GROUP BY 2, 3
   `);
   if (rows.length === 0) return empty;
@@ -132,7 +135,12 @@ async function loadGameFileSlots(
   const platforms: Partial<Record<SeriesPlatform, Map<number, GameFileSlot>>> =
     {};
   const peakTotals = new Map<number, number>();
-  const zero: GameFileSlot = { viewers: 0, channels: 0, peak: 0 };
+  const zero: GameFileSlot = {
+    viewers: 0,
+    channels: 0,
+    peak: 0,
+    liveMinutes: 0,
+  };
   // A day a platform has in the file has all its slots: one the game was not
   // live in is zero.
   const filled = new Set<string>();
@@ -159,6 +167,7 @@ async function loadGameFileSlots(
         viewers: row.viewers,
         channels: row.channels,
         peak: row.peak,
+        liveMinutes: row.live,
       });
     } else if (row.platform === "") {
       peakTotals.set(start, row.peak);

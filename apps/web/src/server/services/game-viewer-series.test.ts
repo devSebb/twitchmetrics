@@ -417,10 +417,15 @@ describe("applyGameFile", () => {
     viewers: { twitch: [100, 100, 100], youtube: [10, 10, 10] },
     channels: { twitch: [5, 5, 5], youtube: [1, 1, 1] },
   };
-  const fileSlot = (viewers: number, peak: number): GameFileSlot => ({
+  const fileSlot = (
+    viewers: number,
+    peak: number,
+    liveMinutes = 30,
+  ): GameFileSlot => ({
     viewers,
     channels: 8,
     peak,
+    liveMinutes,
   });
   const file = {
     platforms: {
@@ -459,5 +464,40 @@ describe("applyGameFile", () => {
     expect(peak?.value).toBe(300);
     // The file's highest minute plus YouTube's reading for that slot.
     expect(summary.peakViewers).toBe(310);
+  });
+
+  it("averages viewers over the minutes live, as BI does", () => {
+    // Live 10 of the first slot's 30 minutes at 300 viewers, then off.
+    const partTime = {
+      platforms: {
+        twitch: new Map([
+          [slot(0).getTime(), fileSlot(100, 300, 10)],
+          [slot(1).getTime(), fileSlot(0, 0, 0)],
+          [slot(2).getTime(), fileSlot(0, 0, 0)],
+        ]),
+      },
+      peakTotals: new Map<number, number>(),
+    };
+    const summary = summarizeGameSeries(applyGameFile(series, partTime));
+    const twitch = summary.avgViewers.rows.find((r) => r.platform === "twitch");
+    expect(twitch?.value).toBe(300);
+  });
+
+  it("counts a reading with viewers as a whole slot and skips empty ones", () => {
+    const summary = summarizeGameSeries({
+      slots: series.slots,
+      viewers: { kick: [400, 0, 200] },
+      channels: {},
+    });
+    expect(summary.avgViewers.rows[0]?.value).toBe(300);
+  });
+
+  it("is zero for a platform never live in the window", () => {
+    const summary = summarizeGameSeries({
+      slots: series.slots,
+      viewers: { kick: [0, 0, 0] },
+      channels: {},
+    });
+    expect(summary.avgViewers.rows[0]?.value).toBe(0);
   });
 });
