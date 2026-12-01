@@ -483,6 +483,57 @@ describe("applyGameFile", () => {
     expect(twitch?.value).toBe(300);
   });
 
+  it("totals all platforms over the time live on any of them", () => {
+    // Twitch live 10 minutes of slot 0, Kick 10 other minutes of it: together
+    // 20 minutes live, not the two averages added up.
+    const two = {
+      platforms: {
+        twitch: new Map([
+          [slot(0).getTime(), fileSlot(100, 300, 10)],
+          [slot(1).getTime(), fileSlot(0, 0, 0)],
+          [slot(2).getTime(), fileSlot(0, 0, 0)],
+        ]),
+        kick: new Map([
+          [slot(0).getTime(), fileSlot(50, 150, 10)],
+          [slot(1).getTime(), fileSlot(0, 0, 0)],
+          [slot(2).getTime(), fileSlot(0, 0, 0)],
+        ]),
+      },
+      peakTotals: new Map<number, number>(),
+      liveTotals: new Map([
+        [slot(0).getTime(), 20],
+        [slot(1).getTime(), 0],
+        [slot(2).getTime(), 0],
+      ]),
+    };
+    const base = { slots: series.slots, viewers: {}, channels: {} };
+    const summary = summarizeGameSeries(applyGameFile(base, two));
+    expect(summary.avgViewers.rows.map((r) => r.value)).toEqual([300, 150]);
+    expect(summary.avgViewers.total).toBe(225);
+  });
+
+  it("takes a quiet day's watch time and live minutes from the daily file", () => {
+    // A whole UTC day with no per-minute data: 600 viewer-minutes over 60
+    // live minutes, whatever the day's readings say.
+    const dayStart = Date.parse("2026-11-26T00:00:00Z");
+    const slots = Array.from({ length: 48 }, (_, i) =>
+      new Date(dayStart + i * 30 * 60 * 1000).toISOString(),
+    );
+    const day = {
+      slots,
+      viewers: { kick: slots.map(() => 0) },
+      channels: {},
+    };
+    const file = {
+      platforms: {},
+      peakTotals: new Map<number, number>(),
+      days: { kick: new Map([[dayStart, { watched: 600, live: 60 }]]) },
+    };
+    const summary = summarizeGameSeries(applyGameFile(day, file));
+    expect(summary.avgViewers.rows[0]?.value).toBe(10);
+    expect(summary.avgViewers.total).toBe(10);
+  });
+
   it("counts a reading with viewers as a whole slot and skips empty ones", () => {
     const summary = summarizeGameSeries({
       slots: series.slots,

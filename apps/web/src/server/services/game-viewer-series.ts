@@ -92,7 +92,17 @@ export type GameSeries = {
    * comes from the per-minute game file; null where it is a reading.
    */
   liveMinutes?: Partial<Record<SeriesPlatform, Values>>;
+  /** The minutes of each slot the game was live on any of those platforms. */
+  liveTotals?: Values;
+  /**
+   * Per platform and UTC day (ISO date), a day's viewer-minutes and live
+   * minutes from the daily game file, for whole days in the series that have
+   * no per-minute data (the game averaged under 10 viewers that day).
+   */
+  dayTotals?: Partial<Record<SeriesPlatform, Record<string, DayTotals>>>;
 };
+
+export type DayTotals = { watched: number; live: number };
 
 export type SlotRun = [first: number, last: number];
 
@@ -318,6 +328,10 @@ export type GameFileSlots = {
   platforms: Partial<Record<SeriesPlatform, ReadonlyMap<number, GameFileSlot>>>;
   /** slot start (ms) -> highest minute of the file's platforms together. */
   peakTotals: ReadonlyMap<number, number>;
+  /** slot start (ms) -> minutes live on any of the file's platforms. */
+  liveTotals?: ReadonlyMap<number, number>;
+  /** platform -> UTC day start (ms) -> the daily game file's totals. */
+  days?: Partial<Record<SeriesPlatform, ReadonlyMap<number, DayTotals>>>;
 };
 
 /**
@@ -367,14 +381,32 @@ export function applyGameFile(
     peaks[platform] = peakValues;
     liveMinutes[platform] = liveValues;
   }
+  // Whole days only: a day the window cuts keeps its readings.
+  const slotsPerDay = DAY_MS / SLOT_MS;
+  const slotCounts = new Map<number, number>();
+  for (const start of slotStarts) {
+    const day = Math.floor(start / DAY_MS) * DAY_MS;
+    slotCounts.set(day, (slotCounts.get(day) ?? 0) + 1);
+  }
+  const dayTotals: NonNullable<GameSeries["dayTotals"]> = {};
+  for (const platform of SERIES_PLATFORMS) {
+    for (const [day, totals] of file.days?.[platform] ?? []) {
+      if (slotCounts.get(day) !== slotsPerDay) continue;
+      (dayTotals[platform] ??= {})[new Date(day).toISOString().slice(0, 10)] =
+        totals;
+      covered = true;
+    }
+  }
   if (!covered) return series;
   return {
     ...series,
+    ...(Object.keys(dayTotals).length > 0 ? { dayTotals } : {}),
     viewers,
     channels,
     peaks,
     liveMinutes,
     peakTotals: slotStarts.map((start) => file.peakTotals.get(start) ?? null),
+    liveTotals: slotStarts.map((start) => file.liveTotals?.get(start) ?? null),
   };
 }
 
@@ -460,8 +492,10 @@ export type GameSeriesSummary = {
    * Hatchet BI's Average CCV: watch time over live time, not over the whole
    * window. The same for a game that is always live; for one live a few hours
    * a week the window's mean reads several times lower (Kings League on
-   * Twitch: 2.6K against BI's 12K, BI check 2026-11-30). The total is the
-   * platforms' sum.
+   * Twitch: 2.6K against BI's 12K, BI check 2026-11-30). The total is all
+   * platforms' watch time over the time the game was live on any of them,
+   * so it is the rows' sum only for a game that is always live (Kings League,
+   * week of 2026-11-23: Twitch 11.6K, Kick 13.5K, together 15.5K in BI).
    */
   avgViewers: SeriesFigures;
   /** Mean over the window per platform; the total is their sum. */
@@ -490,22 +524,55 @@ function mean(values: Values): number | null {
 
 const SLOT_MINUTES = SLOT_MS / 60_000;
 
+type LiveSums = { watched: number; live: number; any: boolean };
+
 /**
- * Viewers averaged over the minutes live. A slot from the per-minute file
- * knows its live minutes; a reading with viewers counts as a whole slot.
+ * A platform's viewer-minutes and live minutes over the series. A day from
+ * the daily game file counts as that file gives it; a slot from the
+ * per-minute file knows its live minutes; a reading with viewers counts as a
+ * whole slot.
  */
-function liveMean(values: Values, liveMinutes?: Values): number | null {
-  let watched = 0;
-  let live = 0;
-  let any = false;
-  values.forEach((value, index) => {
-    if (value === null) return;
-    any = true;
-    watched += value * SLOT_MINUTES;
-    live += liveMinutes?.[index] ?? (value > 0 ? SLOT_MINUTES : 0);
+function liveSums(series: GameSeries, platform: SeriesPlatform): LiveSums {
+  const values = series.viewers[platform];
+  const days = series.dayTotals?.[platform];
+  const liveMinutes = series.liveMinutes?.[platform];
+  const sums: LiveSums = { watched: 0, live: 0, any: false };
+  for (const totals of Object.values(days ?? {})) {
+    sums.watched += totals.watched;
+    sums.live += totals.live;
+    sums.any = true;
+  }
+  values?.forEach((value, index) => {
+    if (value === null || days?.[dayOf(series.slots[index]!)]) return;
+    sums.any = true;
+    sums.watched += value * SLOT_MINUTES;
+    sums.live += liveMinutes?.[index] ?? (value > 0 ? SLOT_MINUTES : 0);
   });
-  if (!any) return null;
-  return live > 0 ? Math.round(watched / live) : 0;
+  return sums;
+}
+
+/**
+ * Minutes the game was live on any platform: per day, the per-minute file's
+ * count (a reading with viewers is a whole slot), and at least the longest
+ * day a platform has in the daily game file.
+ */
+function liveMinutesOnAny(series: GameSeries): number {
+  const totals = columnTotals(series.viewers, series.slots.length);
+  const perDay = new Map<string, number>();
+  series.slots.forEach((slot, index) => {
+    const live =
+      series.liveTotals?.[index] ??
+      ((totals[index] ?? 0) > 0 ? SLOT_MINUTES : 0);
+    perDay.set(dayOf(slot), (perDay.get(dayOf(slot)) ?? 0) + live);
+  });
+  for (const days of Object.values(series.dayTotals ?? {})) {
+    for (const [day, dayTotals] of Object.entries(days)) {
+      perDay.set(day, Math.max(perDay.get(day) ?? 0, dayTotals.live));
+    }
+  }
+  let live = 0;
+  for (const minutes of perDay.values()) live += minutes;
+  return live;
 }
 
 /** Each slot's sum over the platforms that have a value; null when none has. */
@@ -555,11 +622,15 @@ export function summarizeGameSeries(series: GameSeries): GameSeriesSummary {
     const rows: PlatformFigure[] = [];
     for (const platform of SERIES_PLATFORMS) {
       const values = columns[platform];
-      const value = !values
-        ? null
-        : whileLive
-          ? liveMean(values, series.liveMinutes?.[platform])
-          : mean(values);
+      let value = values ? mean(values) : null;
+      if (values && whileLive) {
+        const sums = liveSums(series, platform);
+        value = !sums.any
+          ? null
+          : sums.live > 0
+            ? Math.round(sums.watched / sums.live)
+            : 0;
+      }
       if (!values || value === null) continue;
       const firstIndex = values.findIndex((entry) => entry !== null);
       rows.push({
@@ -598,8 +669,20 @@ export function summarizeGameSeries(series: GameSeries): GameSeriesSummary {
     return fileTotal + others;
   });
 
+  const avgViewers = averages(series.viewers, true);
+  // Only where Stream Hatchet's files say when the game was live; from
+  // readings alone the rows' sum is the better estimate.
+  let together: number | null = null;
+  if (series.dayTotals || series.liveTotals?.some((value) => value !== null)) {
+    let watched = 0;
+    for (const platform of SERIES_PLATFORMS) {
+      watched += liveSums(series, platform).watched;
+    }
+    const live = liveMinutesOnAny(series);
+    together = live > 0 ? Math.round(watched / live) : 0;
+  }
   return {
-    avgViewers: averages(series.viewers, true),
+    avgViewers: { rows: avgViewers.rows, total: together ?? avgViewers.total },
     avgChannels: averages(series.channels),
     peakViewers24h: { rows: peakRows, total: highest(totals, dayStart) },
     peakViewers: highest(totals),

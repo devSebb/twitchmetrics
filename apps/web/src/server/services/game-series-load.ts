@@ -85,14 +85,19 @@ async function loadGameFileSlots(
   prisma: PrismaClient,
   input: { gameId: string; since: Date; until: Date },
 ): Promise<GameFileSlots> {
-  const empty: GameFileSlots = { platforms: {}, peakTotals: new Map() };
+  const empty: GameFileSlots = {
+    platforms: {},
+    peakTotals: new Map(),
+    liveTotals: new Map(),
+  };
   const from = new Date(input.since.toISOString().slice(0, 10));
   const names = await streamHatchetNamesForGame(prisma, input.gameId, from);
   if (names.all.length === 0) return empty;
 
   // Platform rows ('' = all platforms together, for the combined peak): the
-  // highest minute of the slot, and for a platform its mean over the slot and
-  // the minutes of it the game was live.
+  // highest minute of the slot and the minutes of it the game was live (a
+  // minute with a channel counts, also at zero viewers: Stream Hatchet BI
+  // divides by those), and for a platform its mean over the slot.
   const rows = await prisma.$queryRaw<
     {
       platform: string;
@@ -117,24 +122,50 @@ async function loadGameFileSlots(
       GROUP BY 1, 2, 3
     ),
     together AS (
-      SELECT date, minute, sum(v) AS v FROM per GROUP BY 1, 2
+      SELECT date, minute, sum(v) AS v, sum(c) AS c FROM per GROUP BY 1, 2
     )
     SELECT platform, date, (minute / ${SLOT_MINUTES}::int)::int AS slot,
            (sum(v) / ${SLOT_MINUTES}::float8)::float8 AS viewers,
            (sum(c) / ${SLOT_MINUTES}::float8)::float8 AS channels,
            max(v)::float8 AS peak,
-           (count(*) FILTER (WHERE v > 0))::int AS live
+           (count(*) FILTER (WHERE v > 0 OR c > 0))::int AS live
     FROM per GROUP BY 1, 2, 3
     UNION ALL
     SELECT '' AS platform, date, (minute / ${SLOT_MINUTES}::int)::int AS slot,
-           0::float8, 0::float8, max(v)::float8, 0
+           0::float8, 0::float8, max(v)::float8,
+           (count(*) FILTER (WHERE v > 0 OR c > 0))::int
     FROM together GROUP BY 2, 3
   `);
-  if (rows.length === 0) return empty;
+  // The daily game file has every game; the per-minute series only the days
+  // a game averaged 10 viewers. A quiet day's watch time and live minutes
+  // come from here, so the averages can leave its idle time out as well.
+  const dayList: Date[] = [];
+  for (
+    let day = from.getTime();
+    day <= input.until.getTime();
+    day += 24 * 60 * 60 * 1000
+  ) {
+    dayList.push(new Date(day));
+  }
+  const dailyRows = await prisma.$queryRaw<
+    { platform: string; date: Date; watched: number; live: number }[]
+  >(Prisma.sql`
+    SELECT platform, date, sum("minutesWatched")::float8 AS watched,
+           LEAST(sum("minutesLive"), 1440)::int AS live
+    FROM "ShGameDaily"
+    WHERE date = ANY(${dayList}::date[])
+      AND (
+        (platform IN ('twitch', 'kick') AND "gameName" = ANY(${names.all}::text[]))
+        OR (platform = 'yt' AND "gameName" = ANY(${names.youtube}::text[]))
+      )
+    GROUP BY 1, 2
+  `);
+  if (rows.length === 0 && dailyRows.length === 0) return empty;
 
   const platforms: Partial<Record<SeriesPlatform, Map<number, GameFileSlot>>> =
     {};
   const peakTotals = new Map<number, number>();
+  const liveTotals = new Map<number, number>();
   const zero: GameFileSlot = {
     viewers: 0,
     channels: 0,
@@ -152,7 +183,10 @@ async function loadGameFileSlots(
     for (let slot = 0; slot < 1440 / SLOT_MINUTES; slot++) {
       const start = dayStart + slot * SLOT_MS;
       if (series) (platforms[series] ??= new Map()).set(start, zero);
-      else peakTotals.set(start, 0);
+      else {
+        peakTotals.set(start, 0);
+        liveTotals.set(start, 0);
+      }
     }
   };
   for (const row of rows) {
@@ -171,9 +205,24 @@ async function loadGameFileSlots(
       });
     } else if (row.platform === "") {
       peakTotals.set(start, row.peak);
+      liveTotals.set(start, row.live);
     }
   }
-  return { platforms, peakTotals };
+  const days: Partial<
+    Record<SeriesPlatform, Map<number, { watched: number; live: number }>>
+  > = {};
+  for (const row of dailyRows) {
+    const series = GAME_FILE_PLATFORMS[row.platform];
+    // A day with a minute series is already in the slots.
+    if (!series || filled.has(`${row.platform} ${row.date.getTime()}`)) {
+      continue;
+    }
+    (days[series] ??= new Map()).set(row.date.getTime(), {
+      watched: row.watched,
+      live: row.live,
+    });
+  }
+  return { platforms, peakTotals, liveTotals, days };
 }
 
 const nextDay = (day: string) =>

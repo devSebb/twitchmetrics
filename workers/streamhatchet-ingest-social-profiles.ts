@@ -1716,22 +1716,25 @@ async function refreshFollowersFromExport(
   // fresher source (kick-channel-snapshot bumps lastSyncedAt without a
   // count), so Kick skips the guard and lastSyncedAt never moves backwards.
   let updatedRows = 0;
+  const appliedIds = new Set<string>();
   for (let i = 0; i < changed.length; i += UPDATE_BATCH) {
     const chunk = changed.slice(i, i + UPDATE_BATCH);
     const tuples = Prisma.join(
       chunk.map((r) => Prisma.sql`(${r.accountId}::uuid, ${r.reach}::bigint)`),
     );
-    const count = await withRetry(() =>
-      prisma.$executeRaw(Prisma.sql`
+    const applied = await withRetry(() =>
+      prisma.$queryRaw<{ id: string }[]>(Prisma.sql`
         UPDATE "PlatformAccount" AS a
         SET "followerCount" = v.reach,
             "lastSyncedAt" = GREATEST(COALESCE(a."lastSyncedAt", ${snapshotAt}), ${snapshotAt})
         FROM (VALUES ${tuples}) AS v(id, reach)
         WHERE a."id" = v.id
           AND (a.platform = 'kick' OR a."lastSyncedAt" IS NULL OR a."lastSyncedAt" < ${snapshotAt})
+        RETURNING a."id"::text AS id
       `),
     );
-    updatedRows += count;
+    for (const row of applied) appliedIds.add(row.id);
+    updatedRows += applied.length;
     log("info", "Follower updates applied", {
       processed: Math.min(i + UPDATE_BATCH, changed.length),
       total: changed.length,
@@ -1740,13 +1743,19 @@ async function refreshFollowersFromExport(
   }
 
   // 2. Follower history — one snapshot per changed (creator, platform) at the
-  // export date (the DuckDB plan already filtered to changed counts).
+  // export date (the DuckDB plan already filtered to changed counts). Only
+  // where the count was applied: an account something fresher had already
+  // updated kept its count, and writing the export's older figure as a point
+  // anyway drew drops and spikes on the Follower Growth chart (61,171 YouTube
+  // points over 30 % away from the account's count on 2026-11-30).
   const snapshotsCreated = await accrueFollowerSnapshots(
-    changed.map((r) => ({
-      creatorProfileId: r.creatorProfileId,
-      platform: r.platform,
-      followerCount: BigInt(r.reach),
-    })),
+    changed
+      .filter((r) => appliedIds.has(r.accountId))
+      .map((r) => ({
+        creatorProfileId: r.creatorProfileId,
+        platform: r.platform,
+        followerCount: BigInt(r.reach),
+      })),
     snapshotAt,
     REFRESH_SNAPSHOT_SOURCE,
   );
