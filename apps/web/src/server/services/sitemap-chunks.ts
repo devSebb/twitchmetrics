@@ -13,23 +13,37 @@ import { DISCOVERABLE_CREATOR_WHERE } from "@/server/services/creator-visibility
 // entry, 25k URLs is roughly 5MB per file.
 export const CHUNK_SIZE = 25_000;
 
+/** Creators whose clips page (/creator/<slug>/clips) is in the sitemap. */
+export const CLIPS_PAGE_SITEMAP_WHERE = {
+  hasClipsPage: true,
+  creatorProfile: DISCOVERABLE_CREATOR_WHERE,
+} as const;
+
 // Chunk layout: ids [0 .. creatorChunks-1] carry creators (chunk 0 also carries
-// the static pages), then [creatorChunks .. creatorChunks+gameChunks-1] carry
-// games. Computed from live row counts.
+// the static pages), then clipsChunks chunks carry the creators' clips pages,
+// then gameChunks chunks carry games. Computed from live row counts.
 export async function getChunkPlan(): Promise<{
   creatorChunks: number;
+  clipsChunks: number;
   gameChunks: number;
   totalChunks: number;
 }> {
-  const [creatorCount, gameCount] = await Promise.all([
+  const [creatorCount, clipsCount, gameCount] = await Promise.all([
     db.creatorProfile.count({ where: DISCOVERABLE_CREATOR_WHERE }),
+    db.creatorClipSync.count({ where: CLIPS_PAGE_SITEMAP_WHERE }),
     db.game.count(),
   ]);
 
   // At least one creator chunk so chunk 0 always exists to host static pages,
   // even before any creators are ingested.
   const creatorChunks = Math.max(1, Math.ceil(creatorCount / CHUNK_SIZE));
+  const clipsChunks = Math.ceil(clipsCount / CHUNK_SIZE);
   const gameChunks = Math.ceil(gameCount / CHUNK_SIZE);
 
-  return { creatorChunks, gameChunks, totalChunks: creatorChunks + gameChunks };
+  return {
+    creatorChunks,
+    clipsChunks,
+    gameChunks,
+    totalChunks: creatorChunks + clipsChunks + gameChunks,
+  };
 }

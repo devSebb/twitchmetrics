@@ -126,6 +126,8 @@ export type SerializedProfile = {
    * empty: the Featured Clips widget loads them itself.
    */
   featuredClips?: CreatorClipView[];
+  /** The creator has a clips page (/creator/<slug>/clips) to link to. */
+  hasClipsPage?: boolean;
 };
 
 type DashboardGridProps = {

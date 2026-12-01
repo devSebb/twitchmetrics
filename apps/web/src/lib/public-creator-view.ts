@@ -9,7 +9,10 @@ import {
 import { isKnownGrowthRollup } from "@/server/services/creator-growth";
 import { getProfileDataAvailability } from "@/server/services/profile-widget-availability";
 import { getStatsContext } from "@/server/services/creator-streaming-stats";
-import { getStoredTopClips } from "@/server/services/creator-clips";
+import {
+  getStoredTopClips,
+  hasClipsPage,
+} from "@/server/services/creator-clips";
 import { platformFollowerCount } from "@/lib/platform-follower-count";
 import type { SerializedProfile } from "@/components/dashboard/DashboardGrid";
 
@@ -149,6 +152,8 @@ export async function getPublicCreatorView(creator: PublicCreator) {
   )
     ? getStoredTopClips(db, creator.id, FEATURED_CLIPS_LIMIT).catch(() => [])
     : Promise.resolve([]);
+  // Whether the clips card links to /creator/<slug>/clips.
+  const clipsPagePromise = hasClipsPage(db, creator.id).catch(() => false);
 
   const demographicAnalytics =
     isClaimed && creator.publicDemographicsEnabled
@@ -190,11 +195,13 @@ export async function getPublicCreatorView(creator: PublicCreator) {
     })),
   );
 
-  const [dataAvailability, statsContext, featuredClips] = await Promise.all([
-    dataAvailabilityPromise,
-    statsContextPromise,
-    featuredClipsPromise,
-  ]);
+  const [dataAvailability, statsContext, featuredClips, clipsPage] =
+    await Promise.all([
+      dataAvailabilityPromise,
+      statsContextPromise,
+      featuredClipsPromise,
+      clipsPagePromise,
+    ]);
 
   // Data for DashboardGrid (same shape as dashboard page)
   const serialized = {
@@ -220,6 +227,7 @@ export async function getPublicCreatorView(creator: PublicCreator) {
     demographicAnalytics: serializeBigInt(demographicAnalytics),
     audienceDemographics,
     featuredClips,
+    hasClipsPage: clipsPage,
   } as unknown as SerializedProfile;
 
   return {

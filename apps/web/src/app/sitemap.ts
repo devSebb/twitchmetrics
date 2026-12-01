@@ -2,7 +2,11 @@ import type { MetadataRoute } from "next";
 import { db } from "@/server/db";
 import { SITE_URL } from "@/lib/constants/seo";
 import { DISCOVERABLE_CREATOR_WHERE } from "@/server/services/creator-visibility";
-import { CHUNK_SIZE, getChunkPlan } from "@/server/services/sitemap-chunks";
+import {
+  CHUNK_SIZE,
+  CLIPS_PAGE_SITEMAP_WHERE,
+  getChunkPlan,
+} from "@/server/services/sitemap-chunks";
 import {
   CATEGORY_METRICS,
   RANKINGS_PATH,
@@ -114,7 +118,7 @@ export default async function sitemap({
   // Next passes id as a string in dev (route param), a number in prod builds.
   // Coerce so `id === 0` / arithmetic behave identically in both.
   const id = Number(rawId);
-  const { creatorChunks } = await getChunkPlan();
+  const { creatorChunks, clipsChunks } = await getChunkPlan();
 
   // ── Creator chunk ──────────────────────────────────────────────────────────
   if (id < creatorChunks) {
@@ -139,8 +143,32 @@ export default async function sitemap({
       : creatorPages;
   }
 
+  // ── Clips page chunk ───────────────────────────────────────────────────────
+  // lastModified is the creator's newest clip (the last real change), or the
+  // sync date when a clip has no date.
+  if (id < creatorChunks + clipsChunks) {
+    const pages = await db.creatorClipSync.findMany({
+      where: CLIPS_PAGE_SITEMAP_WHERE,
+      select: {
+        newestClipAt: true,
+        syncedAt: true,
+        creatorProfile: { select: { slug: true } },
+      },
+      orderBy: [{ topViewCount: "desc" }, { creatorProfileId: "asc" }],
+      skip: (id - creatorChunks) * CHUNK_SIZE,
+      take: CHUNK_SIZE,
+    });
+
+    return pages.map((page) => ({
+      url: `${SITE_URL}/creator/${page.creatorProfile.slug}/clips`,
+      lastModified: page.newestClipAt ?? page.syncedAt,
+      changeFrequency: "weekly" as const,
+      priority: 0.6,
+    }));
+  }
+
   // ── Game chunk ──────────────────────────────────────────────────────────────
-  const gameIndex = id - creatorChunks;
+  const gameIndex = id - creatorChunks - clipsChunks;
   const games = await db.game.findMany({
     select: { slug: true, updatedAt: true },
     orderBy: { currentViewers: "desc" },
