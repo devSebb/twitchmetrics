@@ -3,7 +3,10 @@ import { db } from "@/server/db";
 import { getLastCompleteStatsDay } from "@/server/services/creator-streaming-stats";
 import { DISCOVERABLE_CREATOR_SQL } from "@/server/services/creator-visibility";
 import { streamHatchetNamesForGame } from "@/server/services/streamhatchet/game-names";
-import { getFreshLiveMetricsDate } from "@/server/services/streamhatchet/live-metrics";
+import {
+  getFreshLiveMetricsDate,
+  loadPlatformLiveTotals,
+} from "@/server/services/streamhatchet/live-metrics";
 
 /**
  * Viewership ranking for /creators (sort=viewership | sort=peak).
@@ -302,24 +305,41 @@ async function rankChannelRows(opts: {
           AND "airtimeMinutes30d" >= ${AVG_MIN_AIRTIME_MINUTES}
         ORDER BY "avgViewers30d" DESC
         LIMIT ${limit}`;
-  const score =
-    opts.sort === "peak"
-      ? Prisma.sql`MAX(c.pk)::float8`
-      : Prisma.sql`SUM(c.h) * 60 / NULLIF(SUM(c.air), 0)`;
   const rows = await db.$queryRaw<Array<{ id: string }>>(Prisma.sql`
-    WITH candidates AS (${candidates}),
-    ranked AS (
-      SELECT c.id, ${score} AS score, SUM(c.h) AS h
-      FROM candidates c GROUP BY c.id
-    )
+    WITH candidates AS (${candidates})
     SELECT cp.id
-    FROM ranked r
-    JOIN "CreatorProfile" cp ON cp.id = r.id
-    WHERE ${DISCOVERABLE_CREATOR_SQL} AND r.score IS NOT NULL
-    ORDER BY r.score DESC, r.h DESC NULLS LAST
-    LIMIT ${opts.take} OFFSET ${opts.skip}
+    FROM "CreatorProfile" cp
+    WHERE cp.id IN (SELECT id FROM candidates) AND ${DISCOVERABLE_CREATOR_SQL}
   `);
-  return rows.map((row) => row.id);
+  // Scored on the figures the list prints (loadPlatformLiveTotals): every
+  // channel the creator has on the platform, not only the ones among the
+  // candidates, with their overlapping airtime counted once.
+  const totals = await loadPlatformLiveTotals(
+    db,
+    rows.map((row) => row.id),
+    opts.shPlatform,
+    opts.date,
+  );
+  const scored: { id: string; score: number; hours: number }[] = [];
+  for (const [id, total] of totals) {
+    if (
+      opts.sort !== "peak" &&
+      total.airtimeMinutes < AVG_MIN_AIRTIME_MINUTES
+    ) {
+      continue;
+    }
+    scored.push({
+      id,
+      score:
+        opts.sort === "peak" ? total.peakViewers : Math.round(total.avgViewers),
+      hours: total.hoursWatched,
+    });
+  }
+  scored.sort(
+    (a, b) =>
+      b.score - a.score || b.hours - a.hours || a.id.localeCompare(b.id),
+  );
+  return scored.slice(opts.skip, opts.skip + opts.take).map((row) => row.id);
 }
 
 export type GameFilter = { id: string; slug: string; name: string };

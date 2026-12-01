@@ -12,6 +12,7 @@
  */
 import type { Platform, PrismaClient } from "@twitchmetrics/database";
 import { internalPlatformForStreamHatchet } from "@/server/services/streamhatchet-identity";
+import { loadMergedPlatformAirtime } from "@/server/services/streamhatchet/platform-airtime";
 
 const DATASET = "live_metrics";
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -176,4 +177,108 @@ export async function getCreatorLiveTotalsBatch(
     if (profileTotals) totals.set(id, profileTotals);
   }
   return totals;
+}
+
+export type PlatformLiveTotals = {
+  airtimeMinutes: number;
+  hoursWatched: number;
+  avgViewers: number;
+  peakViewers: number;
+};
+
+/**
+ * One platform's totals out of a profile's channel rows. Two channels on the
+ * platform count together: the higher peak, the hours watched of both, and
+ * `mergedAirtimeMinutes`, their airtime with the time they overlapped counted
+ * once (platform-airtime.ts; the rows' sum without it). The average is the
+ * hours watched over that airtime, as Stream Hatchet works out a creator's.
+ * Null when no channel was live. Exported for tests.
+ */
+export function platformTotalsFromRows(
+  rows: Pick<MetricRow, "airtimeMinutes" | "hoursWatched" | "peakViewers">[],
+  mergedAirtimeMinutes?: number,
+): PlatformLiveTotals | null {
+  let summedAirtime = 0;
+  let hoursWatched = 0;
+  let peakViewers = 0;
+  for (const row of rows) {
+    if (row.airtimeMinutes <= 0) continue;
+    summedAirtime += row.airtimeMinutes;
+    hoursWatched += row.hoursWatched;
+    peakViewers = Math.max(peakViewers, row.peakViewers);
+  }
+  if (summedAirtime <= 0) return null;
+  const airtimeMinutes = mergedAirtimeMinutes ?? summedAirtime;
+  return {
+    airtimeMinutes,
+    hoursWatched,
+    avgViewers: (hoursWatched * 60) / airtimeMinutes,
+    peakViewers,
+  };
+}
+
+/**
+ * Stream Hatchet's 30-day totals on one platform (its own code: twitch, kick,
+ * yt) for many profiles, from the file of `date`. A profile that was not
+ * live on the platform is absent. The /creators platform tabs take both
+ * their order and their figures from here.
+ */
+export async function loadPlatformLiveTotals(
+  db: PrismaClient,
+  creatorProfileIds: string[],
+  shPlatform: string,
+  date: Date,
+): Promise<Map<string, PlatformLiveTotals>> {
+  const totals = new Map<string, PlatformLiveTotals>();
+  if (creatorProfileIds.length === 0) return totals;
+  const [rows, merged] = await Promise.all([
+    db.shLiveMetric.findMany({
+      where: {
+        creatorProfileId: { in: creatorProfileIds },
+        date,
+        level: "channel",
+        platform: shPlatform,
+      },
+      select: {
+        creatorProfileId: true,
+        airtimeMinutes30d: true,
+        hoursWatched30d: true,
+        peakViewers30d: true,
+      },
+    }),
+    loadMergedPlatformAirtime(db, { date, shPlatform, creatorProfileIds }),
+  ]);
+  const byProfile = new Map<
+    string,
+    Pick<MetricRow, "airtimeMinutes" | "hoursWatched" | "peakViewers">[]
+  >();
+  for (const row of rows) {
+    const list = byProfile.get(row.creatorProfileId) ?? [];
+    list.push({
+      airtimeMinutes: row.airtimeMinutes30d,
+      hoursWatched: row.hoursWatched30d,
+      peakViewers: row.peakViewers30d,
+    });
+    byProfile.set(row.creatorProfileId, list);
+  }
+  for (const [id, list] of byProfile) {
+    const platformTotals = platformTotalsFromRows(list, merged.get(id));
+    if (platformTotals) totals.set(id, platformTotals);
+  }
+  return totals;
+}
+
+/**
+ * loadPlatformLiveTotals for the file's current day. Null when the file is
+ * more than MAX_LAG_DAYS behind `lastCompleteDay`.
+ */
+export async function getPlatformLiveTotalsBatch(
+  db: PrismaClient,
+  creatorProfileIds: string[],
+  shPlatform: string,
+  lastCompleteDay: Date,
+): Promise<Map<string, PlatformLiveTotals> | null> {
+  const date = await getFreshLiveMetricsDate(db, lastCompleteDay);
+  if (!date) return null;
+  return loadPlatformLiveTotals(db, creatorProfileIds, shPlatform, date);
 }

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { creatorTotalsFromRows } from "./live-metrics";
+import { creatorTotalsFromRows, platformTotalsFromRows } from "./live-metrics";
 
 const date = new Date("2026-11-28T00:00:00.000Z");
 const row = (
@@ -61,5 +61,48 @@ describe("creatorTotalsFromRows", () => {
         date,
       ),
     ).toBeNull();
+  });
+});
+
+describe("platformTotalsFromRows", () => {
+  it("counts two channels of the platform together", () => {
+    const totals = platformTotalsFromRows([
+      { airtimeMinutes: 600, hoursWatched: 10_000, peakViewers: 3_000 },
+      { airtimeMinutes: 400, hoursWatched: 5_000, peakViewers: 9_000 },
+      { airtimeMinutes: 0, hoursWatched: 0, peakViewers: 0 },
+    ]);
+    expect(totals).toEqual({
+      airtimeMinutes: 1_000,
+      hoursWatched: 15_000,
+      avgViewers: 900,
+      peakViewers: 9_000,
+    });
+  });
+
+  it("takes the airtime with the channels' overlap counted once", () => {
+    // A main channel and a 24/7 rerun channel: 950 h of rows in a 720 h window.
+    const totals = platformTotalsFromRows(
+      [
+        {
+          airtimeMinutes: 13_800,
+          hoursWatched: 4_000_000,
+          peakViewers: 90_000,
+        },
+        { airtimeMinutes: 43_200, hoursWatched: 320_000, peakViewers: 2_000 },
+      ],
+      43_200,
+    );
+    expect(totals?.airtimeMinutes).toBe(43_200);
+    expect(totals?.avgViewers).toBe(6_000);
+    expect(totals?.peakViewers).toBe(90_000);
+  });
+
+  it("is null when no channel was live", () => {
+    expect(
+      platformTotalsFromRows([
+        { airtimeMinutes: 0, hoursWatched: 0, peakViewers: 0 },
+      ]),
+    ).toBeNull();
+    expect(platformTotalsFromRows([])).toBeNull();
   });
 });

@@ -25,6 +25,7 @@ import {
 import { internalPlatformForStreamHatchet } from "@/server/adapters/streamhatchet";
 import {
   getCreatorLiveTotalsBatch,
+  getPlatformLiveTotalsBatch,
   isLiveMetricDays,
   type CreatorLiveTotals,
 } from "@/server/services/streamhatchet/live-metrics";
@@ -46,6 +47,16 @@ const EMPTY_STATS: StreamingStats = {
 export function emptyStreamingStats(): StreamingStats {
   return { ...EMPTY_STATS };
 }
+
+/**
+ * Stream Hatchet's codes for a platform: the first is the one its 30-day
+ * channel totals use, all of them appear on sessions (YouTube: yt and ytg).
+ */
+const SH_PLATFORM_CODES: Partial<Record<Platform, string[]>> = {
+  twitch: ["twitch"],
+  kick: ["kick"],
+  youtube: ["yt", "ytg"],
+};
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const LAST_DAY_TTL_MS = 10 * 60 * 1000;
@@ -102,6 +113,8 @@ export async function loadSessionSpans(
   db: PrismaClient,
   creatorProfileIds: string[],
   window: Pick<StatsWindow, "start" | "end">,
+  /** Stream Hatchet platform codes to keep; every platform when omitted. */
+  shPlatforms?: string[],
 ): Promise<Map<string, SessionSpan[]>> {
   const byCreator = new Map<string, SessionSpan[]>();
   if (creatorProfileIds.length === 0) return byCreator;
@@ -114,6 +127,7 @@ export async function loadSessionSpans(
       },
       streamEndsAt: { gt: window.start },
       streamBeginsAt: { lt: window.end },
+      ...(shPlatforms ? { platform: { in: shPlatforms } } : {}),
     },
     select: {
       creatorProfileId: true,
@@ -228,7 +242,7 @@ function extractViewers(
  */
 export async function getStreamingStatsBatch(
   creatorProfileIds: string[],
-  opts: { sinceDays?: number } = {},
+  opts: { sinceDays?: number; platform?: Platform | null } = {},
 ): Promise<Map<string, StreamingStats>> {
   const result = new Map<string, StreamingStats>();
   if (creatorProfileIds.length === 0) return result;
@@ -446,6 +460,42 @@ export async function getStreamingStatsBatch(
       stats.airTimeSeconds = totals.airtimeMinutes * 60;
       stats.peakViewers = totals.peakViewers;
       stats.avgViewers = Math.round(totals.avgViewers);
+    }
+  }
+
+  // A platform tab shows that platform's own figures, the ones its order
+  // comes from (creator-ranking.ts rankChannelRows): the all-platform totals
+  // above made the rows look out of order. A creator who was not live on the
+  // platform has no figures there.
+  const shPlatforms = opts.platform ? SH_PLATFORM_CODES[opts.platform] : null;
+  if (shPlatforms && sinceDays === 30) {
+    const [platformTotals, platformSpans] = await Promise.all([
+      getPlatformLiveTotalsBatch(
+        prisma,
+        creatorProfileIds,
+        shPlatforms[0]!,
+        window.lastDay,
+      ).catch(() => null),
+      loadSessionSpans(prisma, creatorProfileIds, window, shPlatforms),
+    ]);
+    if (platformTotals) {
+      for (const creatorId of creatorProfileIds) {
+        const totals = platformTotals.get(creatorId);
+        if (!totals) {
+          result.set(creatorId, emptyStreamingStats());
+          continue;
+        }
+        const average = averageSessionAirtime(
+          platformSpans.get(creatorId) ?? [],
+          window,
+        );
+        result.set(creatorId, {
+          airTimeSeconds: totals.airtimeMinutes * 60,
+          avgAirTimeSeconds: average?.meanSeconds ?? null,
+          peakViewers: totals.peakViewers,
+          avgViewers: Math.round(totals.avgViewers),
+        });
+      }
     }
   }
 

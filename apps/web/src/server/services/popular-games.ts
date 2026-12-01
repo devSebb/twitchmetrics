@@ -398,19 +398,19 @@ export function rankPopularGameContributions(
           platforms: [...game.platformSet].sort(),
         }),
       )
-      // Ranked by hours streamed (Air Time), matching Stream Hatchet's channel
-      // view; watch time breaks ties. Observation-only games carry a live-sample
-      // COUNT in airtimeMinutes (1 per sample), not real minutes, so they can
-      // never outrank a game with measured airtime — they sort after it.
+      // Ranked by hours watched, as Stream Hatchet BI's Overview lists a
+      // creator's games; air time breaks ties. Observation-only games carry a
+      // live-sample COUNT in airtimeMinutes (1 per sample), not real minutes,
+      // and sort after every game with measured data.
       .sort((left, right) => {
         const leftMeasured = left.measurement !== "observed";
         const rightMeasured = right.measurement !== "observed";
         if (leftMeasured !== rightMeasured) return leftMeasured ? -1 : 1;
-        if (left.airtimeMinutes !== right.airtimeMinutes) {
-          return right.airtimeMinutes - left.airtimeMinutes;
-        }
         if (left.minutesWatched !== right.minutesWatched) {
           return left.minutesWatched > right.minutesWatched ? -1 : 1;
+        }
+        if (left.airtimeMinutes !== right.airtimeMinutes) {
+          return right.airtimeMinutes - left.airtimeMinutes;
         }
         if (left.sessionCount !== right.sessionCount) {
           return right.sessionCount - left.sessionCount;

@@ -17,8 +17,8 @@ type PopularGamesProps = {
 };
 
 const HEADING = "Popular Games · Last 30 days";
-// The list is ranked by Air Time (hours streamed), matching Stream Hatchet.
-const SUBHEADING = "Ranked by hours streamed";
+// The list is ranked by hours watched, as Stream Hatchet BI lists them.
+const SUBHEADING = "Ranked by hours watched";
 
 export function PopularGames({ games }: PopularGamesProps) {
   if (games.length === 0) {
@@ -79,7 +79,7 @@ export function PopularGames({ games }: PopularGamesProps) {
                           : "observations"}
                       </span>
                     ) : game.airtimeMinutes !== undefined ? (
-                      <span title="Air Time — the ranking metric">
+                      <span title="Air Time">
                         <span className="font-medium text-[#F2F3F5]">AT:</span>{" "}
                         <span className="text-[#DBDEE1]">
                           {formatDuration(game.airtimeMinutes * 60)}

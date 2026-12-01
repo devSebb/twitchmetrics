@@ -49,7 +49,7 @@ describe("popular game ranking", () => {
     });
   });
 
-  it("ranks by Air Time, then watch time, then real sessions", () => {
+  it("ranks by watch time, then Air Time, then real sessions", () => {
     const ranked = rankPopularGameContributions(
       [
         {
@@ -83,11 +83,11 @@ describe("popular game ranking", () => {
       3,
     );
 
-    // Hours streamed first (SH's ordering); watch time only breaks ties.
+    // Hours watched first (Stream Hatchet BI's order); air time breaks ties.
     expect(ranked.map((game) => game.gameName)).toEqual([
+      "Audience winner",
       "Air Time winner",
       "Many snapshots",
-      "Audience winner",
     ]);
   });
 

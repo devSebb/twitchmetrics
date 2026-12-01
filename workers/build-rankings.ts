@@ -27,7 +27,8 @@
  *   - all-platforms uses Stream Hatchet's creator row (a simulcast's airtime
  *     counts once, the peak is every platform's viewers at the same moment);
  *     a creator without a usable one is ranked from CreatorDailyRollup.
- *   - A platform ranking adds up the creator's channel rows on it.
+ *   - A platform ranking adds up the creator's channel rows on it; the time
+ *     two of them were live together counts once (platform-airtime.ts).
  *   - When ShLiveMetric is more than LIVE_MAX_LAG_DAYS from the rollups' last
  *     day, everything is ranked from the rollups, as before 2026-11-29.
  *   - average-viewers needs AVG_MIN_AIRTIME_MINUTES on air in the window, so
@@ -55,6 +56,7 @@ import {
   isYouTubeVideoCategory,
   loadGameNameSources,
 } from "../apps/web/src/server/services/streamhatchet/game-names";
+import { loadMergedPlatformAirtime } from "../apps/web/src/server/services/streamhatchet/platform-airtime";
 
 const args = process.argv.slice(2);
 const WRITE = args.includes("--write");
@@ -198,6 +200,7 @@ function streamAggregate(
   scope: string,
   window: RankingWindow,
   ids?: string[],
+  mergedAirtime?: Map<string, number>,
 ): Prisma.Sql {
   const day = isoDay(window.end);
   const between = Prisma.sql`BETWEEN ${isoDay(window.start)}::date AND ${day}::date`;
@@ -230,12 +233,27 @@ function streamAggregate(
     `;
   }
   if (window.live) {
+    // Creators with several channels on the platform: their airtime with the
+    // time the channels overlapped counted once.
+    const merged = [...(mergedAirtime ?? [])].filter(
+      ([id]) => !ids || ids.includes(id),
+    );
+    const mergedJoin =
+      merged.length > 0
+        ? Prisma.sql`LEFT JOIN (VALUES ${Prisma.join(
+            merged.map(
+              ([id, minutes]) => Prisma.sql`(${id}::uuid, ${minutes}::float8)`,
+            ),
+          )}) AS o(id, air) ON o.id = m."creatorProfileId"`
+        : Prisma.sql`LEFT JOIN (SELECT NULL::uuid AS id, NULL::float8 AS air) o
+                       ON o.id = m."creatorProfileId"`;
     return Prisma.sql`
       SELECT m."creatorProfileId" AS id,
              (SUM(m."hoursWatched30d") * 60)::float8 AS mw,
-             SUM(m."airtimeMinutes30d")::float8 AS air,
+             COALESCE(MAX(o.air), SUM(m."airtimeMinutes30d"))::float8 AS air,
              MAX(m."peakViewers30d") AS pk
       FROM "ShLiveMetric" m
+      ${mergedJoin}
       WHERE m.date = ${day}::date AND m.level = 'channel'
         AND m.platform = ${SH_PLATFORM[scope]}
         ${only(Prisma.sql`m."creatorProfileId"`)}
@@ -257,14 +275,36 @@ function streamAggregate(
   `;
 }
 
+const mergedAirtimeCache = new Map<string, Promise<Map<string, number>>>();
+
+/** platform-airtime.ts for a platform scope on a live window; else nothing. */
+function mergedAirtimeFor(
+  scope: string,
+  window: RankingWindow,
+): Promise<Map<string, number> | undefined> {
+  const shPlatform = SH_PLATFORM[scope];
+  if (!window.live || !shPlatform) return Promise.resolve(undefined);
+  const key = `${shPlatform} ${isoDay(window.end)}`;
+  let cached = mergedAirtimeCache.get(key);
+  if (!cached) {
+    cached = loadMergedPlatformAirtime(prisma, {
+      date: window.end,
+      shPlatform,
+    });
+    mergedAirtimeCache.set(key, cached);
+  }
+  return cached;
+}
+
 /** The top `depth` of the three viewership rankings for one scope and window. */
 async function rankStreams(
   scope: string,
   window: RankingWindow,
   depth: number,
 ): Promise<Map<string, RankedStream[]>> {
+  const merged = await mergedAirtimeFor(scope, window);
   const rows = await prisma.$queryRaw<RankedStream[]>(Prisma.sql`
-    WITH agg AS MATERIALIZED (${streamAggregate(scope, window)}),
+    WITH agg AS MATERIALIZED (${streamAggregate(scope, window, undefined, merged)}),
     elig AS MATERIALIZED (
       SELECT a.id, a.mw, a.air, a.pk
       FROM agg a JOIN "CreatorProfile" cp ON cp.id = a.id
@@ -314,9 +354,10 @@ async function streamStatsFor(
   // Instagram, TikTok and X have no streams of their own: show the creator's
   // streaming across every platform there.
   const source = SH_PLATFORM[scope] ? scope : "all-platforms";
+  const merged = await mergedAirtimeFor(source, window);
   for (let i = 0; i < ids.length; i += 500) {
     const rows = await prisma.$queryRaw<StreamRow[]>(
-      streamAggregate(source, window, ids.slice(i, i + 500)),
+      streamAggregate(source, window, ids.slice(i, i + 500), merged),
     );
     for (const row of rows) stats.set(row.id, row);
   }

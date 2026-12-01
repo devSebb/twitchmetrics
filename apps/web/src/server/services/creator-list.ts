@@ -407,7 +407,7 @@ async function queryPublicCreators(
     });
 
   if (view === "list") {
-    const statsById = await getStreamingStatsBatch(ids);
+    const statsById = await getStreamingStatsBatch(ids, { platform });
     for (const row of data) {
       const stats = statsById.get(row.id) ?? emptyStreamingStats();
       Object.assign(row, stats);
