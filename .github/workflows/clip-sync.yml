@@ -1,0 +1,66 @@
+# Creator clip sync (workers/clip-sync.ts).
+#
+# WHY THIS EXISTS. Clips used to be fetched inside the tier snapshots, so only
+# tier-polled profiles had any, and only the all-time top 12. This fetches the
+# most-viewed clips (all time, and the last 30 days for creators who are
+# streaming) for every listed Twitch creator that is claimed, has 10k+
+# followers or already has clips, each on its own cadence (daily, weekly or
+# every 30 days).
+#
+# A run that stops early (time budget, rate limit) is not a failure: creators
+# it did not reach are first in line next run. It asks Twitch at the lowest
+# priority ("sweep"), so the tier and game jobs are never held up by it.
+#
+# Manual runs: Actions tab -> this workflow -> Run workflow. dry_run only
+# counts who is due and samples 20 creators; it writes nothing.
+#
+# Required repository secrets: DATABASE_URL, DIRECT_URL, TWITCH_CLIENT_ID,
+# TWITCH_CLIENT_SECRET.
+
+name: Creator clip sync
+
+on:
+  # No `schedule`: GitHub starts this repo's scheduled runs 6-8 h late.
+  # Vercel Cron dispatches it on time (apps/web/vercel.json ->
+  # /api/cron/dispatch/clips, slot in
+  # apps/web/src/server/services/github-dispatch.ts): 13:00 UTC.
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Only count who is due and sample 20 creators (no writes)"
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: clip-sync
+  cancel-in-progress: false
+
+env:
+  DATABASE_URL: ${{ secrets.DATABASE_URL }}
+  DIRECT_URL: ${{ secrets.DIRECT_URL }}
+  TWITCH_CLIENT_ID: ${{ secrets.TWITCH_CLIENT_ID }}
+  TWITCH_CLIENT_SECRET: ${{ secrets.TWITCH_CLIENT_SECRET }}
+  TWITCH_RATE_PRIORITY: sweep
+  # Not `&& ''`: an empty string is falsy here and would always pick --write.
+  MODE_FLAGS: ${{ inputs.dry_run && '--sample 20' || '--write' }}
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+      - name: Generate Prisma client
+        run: pnpm --filter @twitchmetrics/database db:generate
+      - name: Sync creator clips
+        run: |
+          npx tsx --tsconfig apps/web/tsconfig.json workers/clip-sync.ts \
+            --time-budget-min 150 $MODE_FLAGS

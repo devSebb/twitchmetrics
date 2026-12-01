@@ -273,6 +273,7 @@ type TwitchClip = {
   created_at: string;
   thumbnail_url: string;
   duration: number;
+  is_featured?: boolean;
 };
 
 type TwitchVideo = {
@@ -330,6 +331,8 @@ export type ClipData = {
   duration: number;
   language: string | null;
   gameId: string | null;
+  /** Twitch's flag: the broadcaster featured this clip. */
+  isFeatured: boolean;
 };
 
 export type TwitchUserDetail = {
@@ -425,31 +428,49 @@ export async function fetchTopStreams(
   });
 }
 
+/** Helix returns at most this many clips per call. */
+export const TWITCH_CLIPS_PER_CALL = 100;
+
+function toClipData(clip: TwitchClip): ClipData {
+  return {
+    id: clip.id,
+    title: clip.title,
+    thumbnailUrl: clip.thumbnail_url,
+    viewCount: clip.view_count,
+    createdAt: clip.created_at,
+    url: clip.url,
+    duration: clip.duration,
+    language: clip.language || null,
+    gameId: clip.game_id || null,
+    isFeatured: clip.is_featured === true,
+  };
+}
+
 /**
- * Fetch top clips for a broadcaster.
- * Uses GET /clips?broadcaster_id={id}&first={limit}
+ * A broadcaster's most-viewed clips: of all time, or of `window` when given.
+ * Helix orders by view count and has no other order.
+ *
+ * Both ends of the window are always sent: with `started_at` alone Helix
+ * silently makes the window one week.
  */
 export async function fetchClips(
   broadcasterId: string,
   limit: number = 6,
+  window?: { startedAt: Date; endedAt: Date },
 ): Promise<ClipData[]> {
   return withRetry(async () => {
     const data = await helixFetch<PaginatedResponse<TwitchClip>>("/clips", {
       broadcaster_id: broadcasterId,
-      first: String(Math.min(limit, 25)),
+      first: String(Math.min(limit, TWITCH_CLIPS_PER_CALL)),
+      ...(window
+        ? {
+            started_at: window.startedAt.toISOString(),
+            ended_at: window.endedAt.toISOString(),
+          }
+        : {}),
     });
 
-    return data.data.map((clip) => ({
-      id: clip.id,
-      title: clip.title,
-      thumbnailUrl: clip.thumbnail_url,
-      viewCount: clip.view_count,
-      createdAt: clip.created_at,
-      url: clip.url,
-      duration: clip.duration,
-      language: clip.language || null,
-      gameId: clip.game_id || null,
-    }));
+    return data.data.map(toClipData);
   });
 }
 
@@ -482,17 +503,7 @@ export async function fetchClipsByGame(
       ended_at: endedAt,
     });
 
-    return data.data.map((clip) => ({
-      id: clip.id,
-      title: clip.title,
-      thumbnailUrl: clip.thumbnail_url,
-      viewCount: clip.view_count,
-      createdAt: clip.created_at,
-      url: clip.url,
-      duration: clip.duration,
-      language: clip.language || null,
-      gameId: clip.game_id || null,
-    }));
+    return data.data.map(toClipData);
   });
 }
 

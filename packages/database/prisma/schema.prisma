@@ -256,6 +256,7 @@ model CreatorProfile {
   brandPartnerships    BrandPartnership[]
   growthRollups        CreatorGrowthRollup[]
   clips                CreatorClip[]
+  clipSync             CreatorClipSync?
   streamSessions       StreamSessionFact[]
   audienceDemographics AudienceDemographics[]
   dailyRollups         CreatorDailyRollup[]
@@ -738,13 +739,39 @@ model CreatorClip {
   viewCount        Int            @default(0)
   duration         Float?
   gameName         String?
+  /// Twitch's game id, always kept: gameName is only set for games we track.
+  twitchGameId     String?
   language         String?
+  /// Twitch's own flag: the broadcaster featured this clip.
+  isFeatured       Boolean        @default(false)
   createdAt        DateTime
+  /// When the row last changed (workers/clip-sync.ts writes only changes).
   syncedAt         DateTime       @default(now()) @updatedAt
 
   @@unique([creatorProfileId, clipId])
   @@index([creatorProfileId, createdAt(sort: Desc)])
   @@index([creatorProfileId, viewCount(sort: Desc)])
+}
+
+/// One row per creator the clip sync has visited (workers/clip-sync.ts): its
+/// queue (nextSyncAt) and what it found, so pages and the sitemap never count
+/// CreatorClip rows. Not on CreatorProfile: that table's updatedAt is the
+/// profile's sitemap lastmod, and a daily sync must not move it.
+model CreatorClipSync {
+  creatorProfileId String         @id @db.Uuid
+  creatorProfile   CreatorProfile @relation(fields: [creatorProfileId], references: [id], onDelete: Cascade)
+  syncedAt         DateTime
+  nextSyncAt       DateTime
+  clipCount        Int            @default(0)
+  topViewCount     Int            @default(0)
+  newestClipAt     DateTime?
+  /// Enough clips for /creator/<slug>/clips (packages/core/src/clip-sync.ts).
+  hasClipsPage     Boolean        @default(false)
+  /// Why the last sync failed; null after a good one.
+  lastError        String?
+
+  @@index([nextSyncAt])
+  @@index([hasClipsPage])
 }
 
 model GameViewerSnapshot {

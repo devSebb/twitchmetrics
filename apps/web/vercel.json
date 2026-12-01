@@ -49,6 +49,10 @@
       "schedule": "30 11 * * *"
     },
     {
+      "path": "/api/cron/dispatch/clips",
+      "schedule": "0 13 * * *"
+    },
+    {
       "path": "/api/cron/dispatch/sh-followers",
       "schedule": "30 8 * * 1"
     },

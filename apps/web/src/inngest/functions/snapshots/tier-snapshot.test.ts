@@ -70,9 +70,6 @@ vi.mock("@twitchmetrics/core/creator-aggregates", () => ({
 vi.mock("@/server/services/creator-growth", () => ({
   recomputeCreatorGrowthRollups: vi.fn(),
 }));
-vi.mock("@/server/services/clip-sync", () => ({
-  refreshCreatorClips: vi.fn(),
-}));
 vi.mock("@/lib/encryption", () => ({ decryptToken: vi.fn() }));
 
 import { currentTwitchPriority } from "@/server/adapters/twitch-rate";

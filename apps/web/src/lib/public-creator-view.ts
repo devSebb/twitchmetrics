@@ -9,8 +9,12 @@ import {
 import { isKnownGrowthRollup } from "@/server/services/creator-growth";
 import { getProfileDataAvailability } from "@/server/services/profile-widget-availability";
 import { getStatsContext } from "@/server/services/creator-streaming-stats";
+import { getStoredTopClips } from "@/server/services/creator-clips";
 import { platformFollowerCount } from "@/lib/platform-follower-count";
 import type { SerializedProfile } from "@/components/dashboard/DashboardGrid";
+
+/** Clips on the profile and media kit; the widget asks for the same number. */
+export const FEATURED_CLIPS_LIMIT = 6;
 
 export const getPublicCreator = cache(async (slug: string) => {
   const creator = await db.creatorProfile.findUnique({
@@ -137,6 +141,14 @@ export async function getPublicCreatorView(creator: PublicCreator) {
   const dataAvailabilityPromise = getProfileDataAvailability(db, creator);
   // The Stats Row's opening period (the shortest one with streams).
   const statsContextPromise = getStatsContext(db, creator.id);
+  // Stored clips go out in the page HTML, so crawlers that run no JavaScript
+  // read the titles and links. A failed read leaves the widget to load them
+  // itself, as it does for a creator with none stored.
+  const featuredClipsPromise = creator.platformAccounts.some(
+    (account) => account.platform === "twitch",
+  )
+    ? getStoredTopClips(db, creator.id, FEATURED_CLIPS_LIMIT).catch(() => [])
+    : Promise.resolve([]);
 
   const demographicAnalytics =
     isClaimed && creator.publicDemographicsEnabled
@@ -178,9 +190,10 @@ export async function getPublicCreatorView(creator: PublicCreator) {
     })),
   );
 
-  const [dataAvailability, statsContext] = await Promise.all([
+  const [dataAvailability, statsContext, featuredClips] = await Promise.all([
     dataAvailabilityPromise,
     statsContextPromise,
+    featuredClipsPromise,
   ]);
 
   // Data for DashboardGrid (same shape as dashboard page)
@@ -206,6 +219,7 @@ export async function getPublicCreatorView(creator: PublicCreator) {
     brandPartnerships: serializeBigInt(creator.brandPartnerships),
     demographicAnalytics: serializeBigInt(demographicAnalytics),
     audienceDemographics,
+    featuredClips,
   } as unknown as SerializedProfile;
 
   return {

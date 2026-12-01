@@ -12,11 +12,19 @@ type Props = {
 };
 
 export function FeaturedClipsWidget({ profile }: Props) {
+  // Clips the server already read render in the page HTML and are not
+  // fetched again; without them the widget loads its own.
+  const serverClips = profile.featuredClips ?? [];
   const { data, isLoading, isError, refetch } =
-    trpc.snapshot.getFeaturedClips.useQuery({
-      creatorProfileId: profile.id,
-      limit: 6,
-    });
+    trpc.snapshot.getFeaturedClips.useQuery(
+      { creatorProfileId: profile.id, limit: 6 },
+      serverClips.length > 0
+        ? {
+            initialData: { clips: serverClips, hasTwitch: true },
+            staleTime: Infinity,
+          }
+        : undefined,
+    );
 
   if (isError)
     return (

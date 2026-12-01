@@ -8,7 +8,7 @@ import {
  * Every Inngest step calls Twitch as a background job, never as a page
  * request. Inngest runs inside the Vercel Next.js process, where "no
  * priority scope" means a page request (fail fast on 429, no waiting); without
- * this, discover/enrich/claim/clip-sync and any new function would lose their
+ * this, discover/enrich/claim and any new function would lose their
  * 429 handling. Functions that need another priority (game-snapshot, tiers)
  * call withTwitchPriority inside the step: the innermost scope wins.
  *

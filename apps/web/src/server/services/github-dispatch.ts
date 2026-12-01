@@ -23,7 +23,8 @@ export type DispatchSlot = {
     | "sh-daily-sessions.yml"
     | "sh-live-metrics.yml"
     | "sh-follower-freshness.yml"
-    | "youtube-subscriber-sweep.yml";
+    | "youtube-subscriber-sweep.yml"
+    | "clip-sync.yml";
   inputs: Record<string, string>;
 };
 
@@ -101,6 +102,14 @@ export const DISPATCH_SLOTS = {
   "yt-subscribers": {
     cron: "30 11 * * *",
     workflow: "youtube-subscriber-sweep.yml",
+    inputs: {},
+  },
+  // Twitch clips for the creators the clip sync covers, each on its own
+  // cadence (workers/clip-sync.ts). After the tier jobs and the YouTube
+  // sweep; it asks Twitch at the lowest priority and yields to everything.
+  clips: {
+    cron: "0 13 * * *",
+    workflow: "clip-sync.yml",
     inputs: {},
   },
   // Stream Hatchet's social-profiles export, one mode a day (the workflow

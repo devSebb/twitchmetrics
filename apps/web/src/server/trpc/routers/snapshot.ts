@@ -34,6 +34,7 @@ import {
   streamHatchetRollupIdentityWhere,
 } from "@/server/services/streamhatchet-identity";
 import { getViewerHistory } from "@/server/services/viewer-history";
+import { getStoredTopClips } from "@/server/services/creator-clips";
 
 type StreamSession = {
   startedAt: string;
@@ -430,38 +431,14 @@ export const snapshotRouter = router({
 
       // Prefer persisted clips (synced via snapshot jobs). Fall back to live
       // Twitch API call only when the creator has no clips in the DB yet.
-      const stored = await ctx.prisma.creatorClip.findMany({
-        where: { creatorProfileId: input.creatorProfileId },
-        orderBy: { viewCount: "desc" },
-        take: input.limit,
-        select: {
-          clipId: true,
-          title: true,
-          thumbnailUrl: true,
-          url: true,
-          viewCount: true,
-          duration: true,
-          gameName: true,
-          language: true,
-          createdAt: true,
-        },
-      });
+      const stored = await getStoredTopClips(
+        ctx.prisma,
+        input.creatorProfileId,
+        input.limit,
+      );
 
       if (stored.length > 0) {
-        return {
-          clips: stored.map((c) => ({
-            id: c.clipId,
-            title: c.title,
-            thumbnailUrl: c.thumbnailUrl,
-            url: c.url,
-            viewCount: c.viewCount,
-            duration: c.duration ?? 0,
-            gameName: c.gameName,
-            language: c.language,
-            createdAt: c.createdAt.toISOString(),
-          })),
-          hasTwitch: true,
-        };
+        return { clips: stored, hasTwitch: true };
       }
 
       // Fallback: live fetch for creators with no cached clips yet

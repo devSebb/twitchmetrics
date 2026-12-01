@@ -11,6 +11,7 @@ import {
 } from "@/lib/constants/widgets";
 import { type ProfileDataAvailability } from "@/lib/profile-layout";
 import type { StatsContext } from "@/lib/stats-period";
+import type { CreatorClipView } from "@/server/services/creator-clips";
 import { serializedPlatformFollowerCount } from "@/lib/platform-follower-count";
 import {
   EmptyState,
@@ -120,6 +121,11 @@ export type SerializedProfile = {
   brandPartnerships: SerializedBrandPartnership[];
   demographicAnalytics?: SerializedDemographicAnalytics[];
   audienceDemographics?: SerializedAudienceDemographics[];
+  /**
+   * Stored clips read on the server (public profile and media kit). Absent or
+   * empty: the Featured Clips widget loads them itself.
+   */
+  featuredClips?: CreatorClipView[];
 };
 
 type DashboardGridProps = {
