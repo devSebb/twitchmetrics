@@ -5,9 +5,9 @@
 # Neon — on a schedule. Jobs:
 #   - refresh-followers: weekly. Joins the latest daily S3 export's reach
 #     against the twitch/youtube/kick accounts the API tier crons never touch.
-#   - social-links:      monthly. Re-attaches/refreshes IG/TikTok/X link-only
+#   - social-links:      weekly. Re-attaches/refreshes IG/TikTok/X link-only
 #     accounts (handle + follower count) from the same export.
-#   - demographics:      monthly. Upserts AudienceDemographics rows (audience
+#   - demographics:      weekly. Upserts AudienceDemographics rows (audience
 #     age/gender/country/income estimates per social network) from the
 #     contact_demographics table of the same export.
 #   - catalog-catchup:   weekly. Mints CreatorProfile+PlatformAccount for every
@@ -41,11 +41,11 @@
 name: SH follower freshness
 
 on:
-  schedule:
-    - cron: "30 8 * * 1" # Mondays 08:30 UTC — follower refresh
-    - cron: "0 12 1 * *" # 1st of month 12:00 UTC — IG/TikTok/X social links
-    - cron: "0 12 2 * *" # 2nd of month 12:00 UTC — audience demographics
-    - cron: "0 6 * * 0" # Sundays 06:00 UTC — SH catalog catch-up + listing
+  # No schedule here: GitHub's own timer started these 6-13 hours late and
+  # the monthly ones were too slow next to Stream Hatchet BI's daily refresh.
+  # Vercel Cron dispatches each mode on time (apps/web/src/server/services/
+  # github-dispatch.ts): followers Mondays 08:30, social links Tuesdays 12:00,
+  # demographics Wednesdays 12:00, catalog catch-up Sundays 06:00 (all UTC).
   workflow_dispatch:
     inputs:
       mode:
@@ -66,9 +66,7 @@ concurrency:
 
 jobs:
   refresh-followers:
-    if: >-
-      github.event.schedule == '30 8 * * 1' ||
-      (github.event_name == 'workflow_dispatch' && inputs.mode == 'refresh-followers')
+    if: ${{ inputs.mode == 'refresh-followers' }}
     runs-on: ubuntu-latest
     timeout-minutes: 300
     steps:
@@ -105,9 +103,7 @@ jobs:
           --work-dir ${{ runner.temp }}/sh-social
 
   social-links:
-    if: >-
-      github.event.schedule == '0 12 1 * *' ||
-      (github.event_name == 'workflow_dispatch' && inputs.mode == 'social-links')
+    if: ${{ inputs.mode == 'social-links' }}
     runs-on: ubuntu-latest
     timeout-minutes: 240
     steps:
@@ -144,9 +140,7 @@ jobs:
           --work-dir ${{ runner.temp }}/sh-social
 
   demographics:
-    if: >-
-      github.event.schedule == '0 12 2 * *' ||
-      (github.event_name == 'workflow_dispatch' && inputs.mode == 'demographics')
+    if: ${{ inputs.mode == 'demographics' }}
     runs-on: ubuntu-latest
     timeout-minutes: 240
     steps:
@@ -183,9 +177,7 @@ jobs:
           --work-dir ${{ runner.temp }}/sh-social
 
   catalog-catchup:
-    if: >-
-      github.event.schedule == '0 6 * * 0' ||
-      (github.event_name == 'workflow_dispatch' && inputs.mode == 'catalog-catchup')
+    if: ${{ inputs.mode == 'catalog-catchup' }}
     runs-on: ubuntu-latest
     timeout-minutes: 300
     env:
@@ -220,10 +212,8 @@ jobs:
     # catalog-enrich was dispatched.
     # An if: that starts with "!" must be wrapped in ${{ }}.
     if: >-
-      ${{ !cancelled() && (
-      github.event.schedule == '0 6 * * 0' ||
-      (github.event_name == 'workflow_dispatch' &&
-      (inputs.mode == 'catalog-catchup' || inputs.mode == 'catalog-enrich'))) }}
+      ${{ !cancelled() &&
+      (inputs.mode == 'catalog-catchup' || inputs.mode == 'catalog-enrich') }}
     runs-on: ubuntu-latest
     timeout-minutes: 300
     env:

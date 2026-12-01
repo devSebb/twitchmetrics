@@ -22,6 +22,7 @@ export type DispatchSlot = {
     | "creator-snapshots.yml"
     | "sh-daily-sessions.yml"
     | "sh-live-metrics.yml"
+    | "sh-follower-freshness.yml"
     | "youtube-subscriber-sweep.yml";
   inputs: Record<string, string>;
 };
@@ -101,6 +102,36 @@ export const DISPATCH_SLOTS = {
     cron: "30 11 * * *",
     workflow: "youtube-subscriber-sweep.yml",
     inputs: {},
+  },
+  // Stream Hatchet's social-profiles export, one mode a day (the workflow
+  // runs one at a time and keeps a single run waiting). These ran on
+  // GitHub's own timer until 2026-12: 6-13 hours late, and the link counts
+  // and demographics only monthly while Stream Hatchet BI refreshes daily.
+  // Follower counts of the Twitch, YouTube and Kick channels the tier jobs
+  // do not poll.
+  "sh-followers": {
+    cron: "30 8 * * 1",
+    workflow: "sh-follower-freshness.yml",
+    inputs: { mode: "refresh-followers" },
+  },
+  // Instagram, TikTok, X and linked YouTube accounts: handles, follower
+  // counts and each platform's other-channels count.
+  "sh-social-links": {
+    cron: "0 12 * * 2",
+    workflow: "sh-follower-freshness.yml",
+    inputs: { mode: "social-links" },
+  },
+  // Audience demographics reports.
+  "sh-demographics": {
+    cron: "0 12 * * 3",
+    workflow: "sh-follower-freshness.yml",
+    inputs: { mode: "demographics" },
+  },
+  // New Stream Hatchet channels into the catalog, listing, avatars.
+  "sh-catalog": {
+    cron: "0 6 * * 0",
+    workflow: "sh-follower-freshness.yml",
+    inputs: { mode: "catalog-catchup" },
   },
 } as const satisfies Record<string, DispatchSlot>;
 

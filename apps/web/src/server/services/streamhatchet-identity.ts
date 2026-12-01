@@ -49,12 +49,24 @@ export function internalPlatformForStreamHatchet(
   }
 }
 
+/**
+ * The creator's streaming channels: the profile's own accounts and those
+ * still held by profiles merged into it. A merge leaves a second channel on
+ * the same platform on the merged profile (identity/merge.ts), while its
+ * stream history moves to the surviving one, so reading the surviving
+ * profile's accounts alone drops that channel from every chart and list
+ * (caseoh247 under caseoh, 2026-11-30: the Viewer Count chart missed it,
+ * the tiles counted it).
+ */
 export async function getStreamHatchetAccounts(
   prisma: {
     platformAccount: {
       findMany: (args: {
         where: {
-          creatorProfileId: string;
+          OR: [
+            { creatorProfileId: string },
+            { creatorProfile: { mergedIntoId: string } },
+          ];
           platform: { in: Platform[] };
         };
         select: {
@@ -69,7 +81,10 @@ export async function getStreamHatchetAccounts(
 ): Promise<StreamHatchetAccount[]> {
   return prisma.platformAccount.findMany({
     where: {
-      creatorProfileId,
+      OR: [
+        { creatorProfileId },
+        { creatorProfile: { mergedIntoId: creatorProfileId } },
+      ],
       platform: { in: STREAMHATCHET_SUPPORTED_PLATFORMS },
     },
     select: {

@@ -47,6 +47,22 @@
     {
       "path": "/api/cron/dispatch/yt-subscribers",
       "schedule": "30 11 * * *"
+    },
+    {
+      "path": "/api/cron/dispatch/sh-followers",
+      "schedule": "30 8 * * 1"
+    },
+    {
+      "path": "/api/cron/dispatch/sh-social-links",
+      "schedule": "0 12 * * 2"
+    },
+    {
+      "path": "/api/cron/dispatch/sh-demographics",
+      "schedule": "0 12 * * 3"
+    },
+    {
+      "path": "/api/cron/dispatch/sh-catalog",
+      "schedule": "0 6 * * 0"
     }
   ]
 }
