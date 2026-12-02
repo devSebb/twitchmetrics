@@ -2,7 +2,10 @@ import { describe, expect, it, vi } from "vitest";
 
 vi.mock("@sentry/nextjs", () => ({ captureMessage: vi.fn(), flush: vi.fn() }));
 
-import { TIER_SNAPSHOT_JOB_TYPE } from "@/server/services/ingestion/job-types";
+import {
+  CLIP_SYNC_JOB_TYPE,
+  TIER_SNAPSHOT_JOB_TYPE,
+} from "@/server/services/ingestion/job-types";
 import {
   WATCHED_GITHUB_JOBS,
   jobProblems,
@@ -142,5 +145,13 @@ describe("WATCHED_GITHUB_JOBS", () => {
         "streamhatchet-daily-sessions:twitch",
       ]),
     );
+  });
+
+  it("covers the clip sync", () => {
+    expect(
+      WATCHED_GITHUB_JOBS.some(
+        (job) => job.jobType === CLIP_SYNC_JOB_TYPE && job.platform === null,
+      ),
+    ).toBe(true);
   });
 });

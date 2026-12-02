@@ -21,3 +21,6 @@ export const SH_DAILY_SESSIONS_JOB_TYPE = "streamhatchet-daily-sessions";
  * (IngestionRun.platform). Keep in step with the workflow's import steps.
  */
 export const SH_DAILY_SESSIONS_PLATFORMS = ["kick", "yt", "twitch"] as const;
+
+/** The creator clip sync (workers/clip-sync.ts, clip-sync.yml), daily. */
+export const CLIP_SYNC_JOB_TYPE = "creator-clip-sync";

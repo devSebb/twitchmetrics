@@ -4,6 +4,7 @@ import { inngest } from "../../client";
 import { createLogger } from "@/lib/logger";
 import { EMAIL_FROM, sendEmail } from "@/server/services/email";
 import {
+  CLIP_SYNC_JOB_TYPE,
   SH_DAILY_SESSIONS_JOB_TYPE,
   SH_DAILY_SESSIONS_PLATFORMS,
   TIER_SNAPSHOT_JOB_TYPE,
@@ -78,6 +79,15 @@ export const WATCHED_GITHUB_JOBS: readonly WatchedJob[] = [
     maxAgeHours: 28,
     maxRunHours: 5,
   })),
+  // Daily at 13:00 UTC, so at the 14:00 check it is usually in progress.
+  // Runs: 150 min time budget, 180 min workflow timeout. A run that stops at
+  // its time budget is `completed`: the rest is first in line next day.
+  {
+    jobType: CLIP_SYNC_JOB_TYPE,
+    platform: null,
+    maxAgeHours: 28,
+    maxRunHours: 3,
+  },
 ];
 
 /** The only finished status that counts as OK. `degraded` (e.g. a tier run

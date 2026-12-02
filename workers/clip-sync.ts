@@ -27,6 +27,11 @@
  * Twitch pacing: the lowest priority ("sweep"), so page requests, game
  * snapshots and the tier jobs always go first.
  *
+ * Every --write run records an IngestionRun (jobType creator-clip-sync), which
+ * the github-jobs-watchdog checks daily. Stopping at the time budget is a
+ * normal end (`completed`); stopping on Twitch's rate limit, or failing for
+ * more than a quarter of the creators, is `degraded`.
+ *
  * Dry run by default: counts who is due. With --sample N it also asks Twitch
  * about the first N and prints what would be stored, writing nothing.
  *
@@ -54,6 +59,8 @@ import {
   type ClipSyncTarget,
 } from "../apps/web/src/server/services/clip-sync";
 import { AdapterError } from "../apps/web/src/server/adapters/types";
+import { executeIngestionRun } from "../apps/web/src/server/services/ingestion/runs";
+import { CLIP_SYNC_JOB_TYPE } from "../apps/web/src/server/services/ingestion/job-types";
 import {
   getTwitchRateStats,
   withTwitchPriority,
@@ -144,14 +151,56 @@ async function countDue(): Promise<Record<string, number>> {
   };
 }
 
-async function main() {
-  const startedAt = Date.now();
+/** Share of the creators synced that may fail before the run is degraded. */
+const DEGRADED_FAILED_SHARE = 0.25;
 
+async function main() {
   if (!WRITE) {
     log("Dry run", { ...(await countDue()), minFollowers: MIN_FOLLOWERS });
-    if (SAMPLE === 0) return;
+    if (SAMPLE > 0) await run();
+    return;
   }
 
+  await executeIngestionRun(
+    { domain: "creator", scope: "snapshot", jobType: CLIP_SYNC_JOB_TYPE },
+    async () => {
+      const result = await run();
+      const { totals, stoppedBy } = result;
+      const problem =
+        stoppedBy === "rate-limited"
+          ? "stopped by Twitch's rate limit"
+          : stoppedBy === "too-many-failures"
+            ? `stopped after ${totals.failed} failures`
+            : totals.failed > totals.creators * DEGRADED_FAILED_SHARE
+              ? `${totals.failed} of ${totals.creators} creators failed`
+              : null;
+      return {
+        result,
+        summary: {
+          ...(problem
+            ? { status: "degraded" as const, errorSummary: problem }
+            : {}),
+          recordsScanned: totals.creators,
+          recordsWritten: totals.written,
+          recordsFailed: totals.failed,
+          partialCount: result.due - totals.creators,
+          quotaUsed: totals.calls,
+          metadata: {
+            runner: process.env.GITHUB_ACTIONS ? "github" : "local",
+            stoppedBy,
+            due: result.due,
+            deleted: totals.deleted,
+            withClipsPage: totals.withClipsPage,
+            twitch: getTwitchRateStats(),
+          },
+        },
+      };
+    },
+  );
+}
+
+async function run() {
+  const startedAt = Date.now();
   const due = await loadDue(WRITE ? BUDGET : SAMPLE);
   const totals = {
     creators: 0,
@@ -220,12 +269,21 @@ async function main() {
           stoppedBy = "rate-limited";
           return;
         }
-        // A sample has no sync row to record a failure on.
-        if (WRITE) throw error;
+        // Anything else (a database error, say) fails this creator only:
+        // their sync row is untouched, so they are still due next run.
         totals.failed++;
         if (errors.length < 10) {
-          errors.push({ slug: target.slug, error: (error as Error).message });
+          errors.push({
+            slug: target.slug,
+            error: (error as Error).message.slice(0, 300),
+          });
         }
+        // Mostly failures (the database is down, say): stop asking Twitch.
+        if (totals.failed >= 50 && totals.failed > totals.creators) {
+          stoppedBy = "too-many-failures";
+          return;
+        }
+        continue;
       }
       if (WRITE && totals.creators % 1000 === 0) {
         log("Progress", { ...totals, of: due.length });
@@ -246,6 +304,7 @@ async function main() {
     ...(WRITE ? {} : { samples }),
     errors,
   });
+  return { totals, stoppedBy: stoppedBy as string | null, due: due.length };
 }
 
 main()

@@ -119,25 +119,30 @@ export async function syncCreatorClips(
     lastError: null,
   };
 
-  const { deleted, written } = await prisma.$transaction(async (tx) => {
-    const deleted = await tx.$executeRaw(Prisma.sql`
+  // One batch, not an interactive transaction: an interactive one holds a
+  // connection between statements and expired (5 s) when the pool was busy,
+  // which failed the whole first run (2026-12-02).
+  const results = await prisma.$transaction([
+    prisma.$executeRaw(Prisma.sql`
       DELETE FROM "CreatorClip"
       WHERE "creatorProfileId" = ${target.creatorProfileId}::uuid
         AND NOT ("clipId" = ANY(${keepIds}::text[]))
-    `);
-    const written =
-      clips.length > 0
-        ? await tx.$executeRaw(
-            upsertClipsSql(target.creatorProfileId, clips, gameNames),
-          )
-        : 0;
-    await tx.creatorClipSync.upsert({
+    `),
+    prisma.creatorClipSync.upsert({
       where: { creatorProfileId: target.creatorProfileId },
       update: syncRow,
       create: { creatorProfileId: target.creatorProfileId, ...syncRow },
-    });
-    return { deleted, written };
-  });
+    }),
+    ...(clips.length > 0
+      ? [
+          prisma.$executeRaw(
+            upsertClipsSql(target.creatorProfileId, clips, gameNames),
+          ),
+        ]
+      : []),
+  ]);
+  const deleted = results[0];
+  const written = clips.length > 0 ? (results[2] as number) : 0;
 
   return {
     calls,
