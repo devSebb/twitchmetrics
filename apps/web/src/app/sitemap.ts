@@ -6,6 +6,7 @@ import {
   CHUNK_SIZE,
   CLIPS_PAGE_SITEMAP_WHERE,
   getChunkPlan,
+  sitemapRead,
 } from "@/server/services/sitemap-chunks";
 import {
   CATEGORY_METRICS,
@@ -122,13 +123,15 @@ export default async function sitemap({
 
   // ── Creator chunk ──────────────────────────────────────────────────────────
   if (id < creatorChunks) {
-    const creators = await db.creatorProfile.findMany({
-      where: DISCOVERABLE_CREATOR_WHERE,
-      select: { slug: true, updatedAt: true },
-      orderBy: { totalFollowers: "desc" },
-      skip: id * CHUNK_SIZE,
-      take: CHUNK_SIZE,
-    });
+    const creators = await sitemapRead(() =>
+      db.creatorProfile.findMany({
+        where: DISCOVERABLE_CREATOR_WHERE,
+        select: { slug: true, updatedAt: true },
+        orderBy: { totalFollowers: "desc" },
+        skip: id * CHUNK_SIZE,
+        take: CHUNK_SIZE,
+      }),
+    );
 
     const creatorPages: MetadataRoute.Sitemap = creators.map((c) => ({
       url: `${SITE_URL}/creator/${c.slug}`,
@@ -147,17 +150,19 @@ export default async function sitemap({
   // lastModified is the creator's newest clip (the last real change), or the
   // sync date when a clip has no date.
   if (id < creatorChunks + clipsChunks) {
-    const pages = await db.creatorClipSync.findMany({
-      where: CLIPS_PAGE_SITEMAP_WHERE,
-      select: {
-        newestClipAt: true,
-        syncedAt: true,
-        creatorProfile: { select: { slug: true } },
-      },
-      orderBy: [{ topViewCount: "desc" }, { creatorProfileId: "asc" }],
-      skip: (id - creatorChunks) * CHUNK_SIZE,
-      take: CHUNK_SIZE,
-    });
+    const pages = await sitemapRead(() =>
+      db.creatorClipSync.findMany({
+        where: CLIPS_PAGE_SITEMAP_WHERE,
+        select: {
+          newestClipAt: true,
+          syncedAt: true,
+          creatorProfile: { select: { slug: true } },
+        },
+        orderBy: [{ topViewCount: "desc" }, { creatorProfileId: "asc" }],
+        skip: (id - creatorChunks) * CHUNK_SIZE,
+        take: CHUNK_SIZE,
+      }),
+    );
 
     return pages.map((page) => ({
       url: `${SITE_URL}/creator/${page.creatorProfile.slug}/clips`,
@@ -169,12 +174,14 @@ export default async function sitemap({
 
   // ── Game chunk ──────────────────────────────────────────────────────────────
   const gameIndex = id - creatorChunks - clipsChunks;
-  const games = await db.game.findMany({
-    select: { slug: true, updatedAt: true },
-    orderBy: { currentViewers: "desc" },
-    skip: gameIndex * CHUNK_SIZE,
-    take: CHUNK_SIZE,
-  });
+  const games = await sitemapRead(() =>
+    db.game.findMany({
+      select: { slug: true, updatedAt: true },
+      orderBy: { currentViewers: "desc" },
+      skip: gameIndex * CHUNK_SIZE,
+      take: CHUNK_SIZE,
+    }),
+  );
 
   return games.map((g) => ({
     url: `${SITE_URL}/game/${g.slug}`,

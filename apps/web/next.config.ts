@@ -13,6 +13,9 @@ const nextConfig: NextConfig = {
   // middleware and would add a second hop for a visitor on the old domain.
   // For the same reason the middleware strips trailing slashes itself.
   skipTrailingSlashRedirect: true,
+  // The sitemap files take turns on the database during the build
+  // (sitemap-chunks.ts), so the last ones wait longer than the default 60 s.
+  staticPageGenerationTimeout: 180,
   async headers() {
     return [
       {
