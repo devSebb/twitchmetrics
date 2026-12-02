@@ -1,195 +1,178 @@
-import { ClaimMethod, Platform } from "@twitchmetrics/database";
 import { TRPCError } from "@trpc/server";
 import { z } from "zod";
-import { inngest } from "@/inngest/client";
-import { verifyBioChallenge } from "@/server/services/bio-verification";
 import {
+  isOAuthProviderConfigured,
+  type OAuthProviderId,
+} from "@/lib/oauth-providers";
+import {
+  ClaimError,
+  MAX_EVIDENCE_URLS,
   approveClaimRequest,
-  initiateClaim,
   rejectClaimRequest,
+  submitManualReview,
 } from "@/server/services/claiming";
-import { validateClaimAttempt } from "@/server/services/claim-guards";
-import { logAudit } from "@/server/services/audit";
 import {
-  adminProcedure,
-  creatorProcedure,
-  protectedProcedure,
-} from "../middleware";
+  OwnershipError,
+  STREAMING_PLATFORMS,
+  isStarterProfile,
+  releaseOwnership,
+} from "@/server/services/ownership";
+import {
+  ConflictStateError,
+  resolveOwnershipConflict,
+} from "@/server/services/ownership-conflicts";
+import { PLATFORM_PROVIDER } from "@/server/services/platform-identity";
+import { adminProcedure, protectedProcedure } from "../middleware";
 import { router } from "../root";
 
-function attemptsRemainingFromNotes(notes: string | null): number | null {
-  if (!notes) return null;
-  const match = notes.match(/bio_attempts:(\d+)/);
-  if (!match?.[1]) return null;
-  const attempts = Number.parseInt(match[1], 10);
-  if (!Number.isFinite(attempts)) return null;
-  return Math.max(0, 3 - attempts);
+/** How long a connect result stays worth showing on the claim page. */
+const RECENT_CONNECT_MS = 10 * 60 * 1000;
+/** How long a decided claim stays in the notification bell. */
+const RECENT_DECISION_MS = 14 * 24 * 60 * 60 * 1000;
+
+function clientIpOf(headers: Headers): string {
+  const forwarded = headers.get("x-forwarded-for")?.split(",")[0]?.trim();
+  return forwarded || headers.get("x-real-ip") || "unknown";
 }
 
-function extractClientIp(headers: Headers): string {
-  const forwarded = headers.get("x-forwarded-for");
-  if (forwarded) {
-    const first = forwarded.split(",")[0]?.trim();
-    if (first) return first;
+/** Turns the services' typed errors into messages the page can show. */
+function toTrpcError(error: unknown): never {
+  if (error instanceof ClaimError) {
+    throw new TRPCError({
+      code: error.code === "rate_limited" ? "TOO_MANY_REQUESTS" : "BAD_REQUEST",
+      message: error.message,
+    });
   }
-  return headers.get("x-real-ip") ?? "unknown";
+  if (error instanceof OwnershipError || error instanceof ConflictStateError) {
+    throw new TRPCError({ code: "CONFLICT", message: error.message });
+  }
+  throw error;
 }
+
+const pageInput = z.object({
+  page: z.number().int().positive().default(1),
+  limit: z.number().int().min(1).max(50).default(20),
+});
 
 export const claimRouter = router({
-  initiate: protectedProcedure
-    .input(
-      z.object({
-        creatorProfileId: z.string().uuid(),
-        method: z.nativeEnum(ClaimMethod),
-        platform: z.nativeEnum(Platform),
-        evidenceUrls: z.array(z.string().url()).max(5).optional(),
-      }),
-    )
-    .mutation(async ({ ctx, input }) => {
-      const clientIp = extractClientIp(ctx.headers);
-
-      const guard = await validateClaimAttempt(
-        ctx.user.id,
-        input.creatorProfileId,
-        input.method,
-        clientIp,
-      );
-      if (!guard.allowed) {
-        throw new TRPCError({
-          code: "TOO_MANY_REQUESTS",
-          message: guard.reason,
-        });
-      }
-
-      const result = await initiateClaim({
-        userId: ctx.user.id,
-        creatorProfileId: input.creatorProfileId,
-        method: input.method,
-        platform: input.platform,
-        ...(input.evidenceUrls ? { evidenceUrls: input.evidenceUrls } : {}),
-      });
-
-      if (result.status !== "rejected") {
-        await inngest.send({
-          name: "claim/initiated",
-          data: {
-            claimRequestId: result.claimRequestId,
-            method: input.method,
-          },
-        });
-      }
-
-      return result;
-    }),
-
-  verifyBio: protectedProcedure
-    .input(z.object({ claimRequestId: z.string().uuid() }))
-    .mutation(async ({ ctx, input }) => {
-      const claimRequest = await ctx.prisma.claimRequest.findUnique({
-        where: { id: input.claimRequestId },
-        select: { id: true, userId: true, updatedAt: true },
-      });
-
-      if (!claimRequest || claimRequest.userId !== ctx.user.id) {
-        throw new TRPCError({ code: "FORBIDDEN" });
-      }
-
-      const secondsSinceUpdate =
-        (Date.now() - claimRequest.updatedAt.getTime()) / 1000;
-      if (secondsSinceUpdate < 5) {
-        throw new TRPCError({
-          code: "TOO_MANY_REQUESTS",
-          message: "Please wait before trying again",
-        });
-      }
-
-      return verifyBioChallenge(input.claimRequestId);
-    }),
-
-  getStatus: protectedProcedure
+  /** Everything the claim page needs to decide what to show. */
+  getState: protectedProcedure
     .input(z.object({ creatorProfileId: z.string().uuid() }))
     .query(async ({ ctx, input }) => {
-      const latestClaim = await ctx.prisma.claimRequest.findFirst({
-        where: {
-          creatorProfileId: input.creatorProfileId,
-          userId: ctx.user.id,
-        },
-        orderBy: { createdAt: "desc" },
-      });
+      const userId = ctx.user.id;
+      const since = new Date(Date.now() - RECENT_CONNECT_MS);
 
-      if (!latestClaim) {
-        return null;
+      const [profile, ownProfile, latestClaim, openConflict, lastConnect] =
+        await Promise.all([
+          ctx.prisma.creatorProfile.findUnique({
+            where: { id: input.creatorProfileId },
+            select: {
+              userId: true,
+              mergedIntoId: true,
+              platformAccounts: {
+                where: {
+                  discoverySource: null,
+                  platform: { in: [...STREAMING_PLATFORMS] },
+                },
+                select: { platform: true },
+              },
+            },
+          }),
+          ctx.prisma.creatorProfile.findUnique({
+            where: { userId },
+            select: {
+              id: true,
+              catalogSource: true,
+              platformAccounts: {
+                select: { platform: true, discoverySource: true },
+              },
+            },
+          }),
+          ctx.prisma.claimRequest.findFirst({
+            where: { creatorProfileId: input.creatorProfileId, userId },
+            orderBy: { createdAt: "desc" },
+            select: { status: true, reviewNotes: true },
+          }),
+          ctx.prisma.ownershipConflict.findFirst({
+            where: {
+              creatorProfileId: input.creatorProfileId,
+              challengerUserId: userId,
+              status: "open",
+            },
+            select: { id: true },
+          }),
+          ctx.prisma.platformConnectEvent.findFirst({
+            where: { userId, createdAt: { gte: since } },
+            orderBy: { createdAt: "desc" },
+            select: {
+              platform: true,
+              outcome: true,
+              creatorProfileId: true,
+            },
+          }),
+        ]);
+
+      if (!profile || profile.mergedIntoId) {
+        throw new TRPCError({ code: "NOT_FOUND" });
       }
+
+      const ownership =
+        profile.userId === userId
+          ? ("mine" as const)
+          : profile.userId
+            ? ("other" as const)
+            : ("unowned" as const);
+
+      const platforms = [
+        ...new Set(profile.platformAccounts.map((a) => a.platform)),
+      ];
 
       return {
-        id: latestClaim.id,
-        status: latestClaim.status,
-        method: latestClaim.method,
-        challengeCode: latestClaim.challengeCode,
-        attemptsRemaining: attemptsRemainingFromNotes(latestClaim.reviewNotes),
-        challengeExpiresAt:
-          latestClaim.challengeExpiresAt?.toISOString() ?? null,
+        ownership,
+        /** Platform logins that can prove ownership of this profile. */
+        verifyOptions: platforms.map((platform) => {
+          const provider = PLATFORM_PROVIDER[platform];
+          return {
+            platform,
+            provider,
+            ready: isOAuthProviderConfigured(provider as OAuthProviderId),
+          };
+        }),
+        isManager: ctx.user.role === "talent_manager",
+        ownsAnotherProfile:
+          ownership !== "mine" &&
+          ownProfile !== null &&
+          !isStarterProfile(ownProfile),
+        review: latestClaim,
+        conflictOpen: openConflict !== null,
+        lastConnect,
       };
     }),
 
-  checkConnection: protectedProcedure
-    .input(z.object({ creatorProfileId: z.string().uuid() }))
-    .query(async ({ ctx, input }) => {
-      const profile = await ctx.prisma.creatorProfile.findUnique({
-        where: { id: input.creatorProfileId },
-        select: {
-          primaryPlatform: true,
-          platformAccounts: {
-            select: { platformUserId: true, platform: true },
-            take: 1,
-            orderBy: { createdAt: "desc" },
-          },
-        },
-      });
-
-      if (!profile) {
-        return {
-          connected: false,
-          matches: false,
-          platform: null,
-          provider: null,
-        };
+  submitManualReview: protectedProcedure
+    .input(
+      z
+        .object({
+          creatorProfileId: z.string().uuid(),
+          evidenceUrls: z.array(z.string().url()).max(MAX_EVIDENCE_URLS),
+          notes: z.string().trim().max(500).optional(),
+        })
+        .refine((v) => v.evidenceUrls.length > 0 || Boolean(v.notes), {
+          message: "Add at least one link or a note for the reviewer.",
+        }),
+    )
+    .mutation(async ({ ctx, input }) => {
+      try {
+        return await submitManualReview({
+          userId: ctx.user.id,
+          creatorProfileId: input.creatorProfileId,
+          evidenceUrls: input.evidenceUrls,
+          notes: input.notes || null,
+          clientIp: clientIpOf(ctx.headers),
+        });
+      } catch (error) {
+        return toTrpcError(error);
       }
-
-      const providerByPlatform: Partial<Record<Platform, string>> = {
-        twitch: "twitch",
-        youtube: "google",
-        x: "twitter",
-        instagram: "instagram",
-        tiktok: "tiktok",
-      };
-
-      const platform = profile.primaryPlatform;
-      const provider = providerByPlatform[platform] ?? null;
-
-      if (!provider) {
-        return { connected: false, matches: false, platform, provider: null };
-      }
-
-      const account = await ctx.prisma.account.findFirst({
-        where: { userId: ctx.user.id, provider },
-        select: { providerAccountId: true },
-        orderBy: { id: "desc" },
-      });
-
-      if (!account?.providerAccountId) {
-        return { connected: false, matches: false, platform, provider };
-      }
-
-      const primaryPlatformAccount = profile.platformAccounts.find(
-        (pa) => pa.platform === platform,
-      );
-
-      const matches =
-        !!primaryPlatformAccount &&
-        primaryPlatformAccount.platformUserId === account.providerAccountId;
-
-      return { connected: true, matches, platform, provider };
     }),
 
   myClaims: protectedProcedure.query(async ({ ctx }) => {
@@ -209,249 +192,75 @@ export const claimRouter = router({
     });
   }),
 
-  /**
-   * Self-register a Twitch channel when no pre-discovered profile exists.
-   *
-   * Looks up the Twitch user by login, populates the creator's existing
-   * placeholder profile with real data, and fires an immediate snapshot so
-   * the dashboard shows real stats right away.
-   *
-   * Returns { slug } on success, or { redirect: profileId } when an unclaimed
-   * pre-discovered profile already exists for that channel (caller should
-   * redirect to the standard claim flow for that profile).
-   */
-  selfRegister: creatorProcedure
-    .input(
-      z.object({
-        twitchLogin: z
-          .string()
-          .min(1)
-          .max(25)
-          .regex(/^[a-zA-Z0-9_]+$/, "Invalid Twitch username"),
-      }),
-    )
-    .mutation(async ({ ctx, input }) => {
-      const userId = ctx.user.id;
-      const login = input.twitchLogin.toLowerCase();
+  /** Recent decisions on the user's claims and conflicts, for the bell. */
+  myUpdates: protectedProcedure.query(async ({ ctx }) => {
+    const since = new Date(Date.now() - RECENT_DECISION_MS);
+    const profile = { select: { displayName: true, slug: true } };
 
-      // Rate limit: max 3 selfRegister attempts per hour per user.
-      // We count recent manual_review ClaimRequests as a simple proxy
-      // (no schema change needed — selfRegister is conceptually similar).
-      const recentAttempts = await ctx.prisma.claimRequest.count({
+    const [claims, conflicts] = await Promise.all([
+      ctx.prisma.claimRequest.findMany({
         where: {
-          userId,
+          userId: ctx.user.id,
           method: "manual_review",
-          createdAt: { gte: new Date(Date.now() - 60 * 60 * 1000) },
-        },
-      });
-      if (recentAttempts >= 3) {
-        throw new TRPCError({
-          code: "TOO_MANY_REQUESTS",
-          message: "Too many registration attempts. Please try again later.",
-        });
-      }
-
-      // Guard: user must not already have a real (non-placeholder) Twitch account.
-      const existingTwitchAccount = await ctx.prisma.platformAccount.findFirst({
-        where: { creatorProfile: { userId }, platform: "twitch" },
-        select: { platformUserId: true, platformUsername: true },
-      });
-      if (
-        existingTwitchAccount &&
-        !/^\d+$/.test(existingTwitchAccount.platformUserId)
-      ) {
-        throw new TRPCError({
-          code: "CONFLICT",
-          message: "You already have a Twitch channel registered.",
-        });
-      }
-
-      // Look up the Twitch user — errors if the channel doesn't exist.
-      const { twitchAdapter } = await import("@/server/adapters/twitch");
-      let twitchProfile;
-      try {
-        twitchProfile = await twitchAdapter.fetchProfile(login);
-      } catch {
-        throw new TRPCError({
-          code: "NOT_FOUND",
-          message: `Twitch channel "${login}" not found. Check the username and try again.`,
-        });
-      }
-
-      const { platformUserId, platformDisplayName, platformAvatarUrl, bio } =
-        twitchProfile;
-
-      // Guard: another user has already claimed this platformUserId.
-      const conflictAccount = await ctx.prisma.platformAccount.findUnique({
-        where: {
-          platform_platformUserId: { platform: "twitch", platformUserId },
+          status: { in: ["approved", "rejected"] },
+          resolvedAt: { gte: since },
         },
         select: {
           id: true,
-          creatorProfile: {
-            select: { id: true, userId: true, slug: true },
-          },
+          status: true,
+          resolvedAt: true,
+          creatorProfile: profile,
         },
-      });
-
-      if (conflictAccount) {
-        const ownerUserId = conflictAccount.creatorProfile.userId;
-        if (ownerUserId && ownerUserId !== userId) {
-          throw new TRPCError({
-            code: "CONFLICT",
-            message:
-              "This Twitch channel is already claimed by another account.",
-          });
-        }
-        if (!ownerUserId) {
-          // Pre-discovered unclaimed profile — redirect to the standard claim flow.
-          return { redirect: conflictAccount.creatorProfile.id } as {
-            redirect: string;
-            slug?: never;
-          };
-        }
-      }
-
-      // Fetch the creator's existing placeholder profile (created during onboarding).
-      const creatorProfile = await ctx.prisma.creatorProfile.findUnique({
-        where: { userId },
-        select: { id: true, slug: true },
-      });
-      if (!creatorProfile) {
-        throw new TRPCError({ code: "INTERNAL_SERVER_ERROR" });
-      }
-
-      // Determine the new slug: prefer the Twitch login if it's not taken.
-      const slugTaken = await ctx.prisma.creatorProfile.findFirst({
-        where: { slug: login, NOT: { userId } },
-        select: { id: true },
-      });
-      const newSlug = slugTaken ? creatorProfile.slug : login;
-
-      // Populate the profile with real Twitch data.
-      await ctx.prisma.creatorProfile.update({
-        where: { id: creatorProfile.id },
-        data: {
-          ...(platformDisplayName ? { displayName: platformDisplayName } : {}),
-          ...(platformAvatarUrl ? { avatarUrl: platformAvatarUrl } : {}),
-          ...(bio ? { bio } : {}),
-          slug: newSlug,
-          primaryPlatform: "twitch",
-        },
-      });
-
-      // Upsert the PlatformAccount with real data.
-      const platformAccount = await ctx.prisma.platformAccount.upsert({
-        where: {
-          platform_platformUserId: { platform: "twitch", platformUserId },
-        },
-        create: {
-          creatorProfileId: creatorProfile.id,
-          platform: "twitch",
-          platformUserId,
-          platformUsername: login,
-          ...(platformDisplayName ? { platformDisplayName } : {}),
-          isOAuthConnected: false,
-        },
-        update: {
-          creatorProfileId: creatorProfile.id,
-          platformUsername: login,
-          ...(platformDisplayName ? { platformDisplayName } : {}),
-        },
-      });
-
-      // Trigger an immediate snapshot so the dashboard shows real data right away.
-      try {
-        void inngest.send({
-          name: "creator/platform.connected",
-          data: {
-            creatorProfileId: creatorProfile.id,
-            platform: "twitch" as Platform,
-            platformUserId,
-            platformAccountId: platformAccount.id,
-          },
-        });
-      } catch {
-        // Non-blocking
-      }
-
-      return { slug: newSlug } as { slug: string; redirect?: never };
-    }),
-
-  listPending: adminProcedure
-    .input(
-      z.object({
-        page: z.number().int().positive().default(1),
-        limit: z.number().int().min(1).max(50).default(20),
+        orderBy: { resolvedAt: "desc" },
+        take: 5,
       }),
-    )
-    .query(async ({ ctx, input }) => {
-      const skip = (input.page - 1) * input.limit;
+      ctx.prisma.ownershipConflict.findMany({
+        where: {
+          challengerUserId: ctx.user.id,
+          OR: [{ status: "open" }, { resolvedAt: { gte: since } }],
+        },
+        select: {
+          id: true,
+          status: true,
+          resolvedAt: true,
+          creatorProfile: profile,
+        },
+        orderBy: { createdAt: "desc" },
+        take: 5,
+      }),
+    ]);
 
-      const [items, total] = await Promise.all([
-        ctx.prisma.claimRequest.findMany({
-          where: {
-            status: "pending",
-            method: "manual_review",
-          },
-          include: {
-            creatorProfile: {
-              select: {
-                id: true,
-                displayName: true,
-                slug: true,
-                avatarUrl: true,
-              },
-            },
-            user: {
-              select: {
-                id: true,
-                email: true,
-                name: true,
-              },
-            },
-          },
-          orderBy: { createdAt: "asc" },
-          skip,
-          take: input.limit,
-        }),
-        ctx.prisma.claimRequest.count({
-          where: { status: "pending", method: "manual_review" },
-        }),
-      ]);
+    return { claims, conflicts };
+  }),
 
-      return {
-        items,
-        total,
-        page: input.page,
-        limit: input.limit,
-      };
-    }),
+  /* ---------------------------- admin ---------------------------- */
+
+  /** Work waiting for an admin: pending reviews and open conflicts. */
+  pendingCounts: adminProcedure.query(async ({ ctx }) => {
+    const [claims, conflicts] = await Promise.all([
+      ctx.prisma.claimRequest.count({ where: { status: "pending" } }),
+      ctx.prisma.ownershipConflict.count({ where: { status: "open" } }),
+    ]);
+    return { claims, conflicts, total: claims + conflicts };
+  }),
 
   approve: adminProcedure
     .input(
       z.object({
         claimRequestId: z.string().uuid(),
-        reviewNotes: z.string().max(500).optional(),
+        reviewNotes: z.string().trim().max(500).optional(),
       }),
     )
     .mutation(async ({ ctx, input }) => {
-      await ctx.prisma.claimRequest.update({
-        where: { id: input.claimRequestId },
-        data: {
-          reviewNotes: input.reviewNotes ?? null,
-        },
-      });
-      await approveClaimRequest(input.claimRequestId, ctx.user.id);
-
-      logAudit({
-        userId: ctx.user.id,
-        action: "claim.approve",
-        targetType: "ClaimRequest",
-        targetId: input.claimRequestId,
-        metadata: { reviewNotes: input.reviewNotes },
-      });
-
+      try {
+        await approveClaimRequest({
+          claimRequestId: input.claimRequestId,
+          adminId: ctx.user.id,
+          reviewNotes: input.reviewNotes || undefined,
+        });
+      } catch (error) {
+        return toTrpcError(error);
+      }
       return { success: true };
     }),
 
@@ -459,25 +268,151 @@ export const claimRouter = router({
     .input(
       z.object({
         claimRequestId: z.string().uuid(),
-        reviewNotes: z.string().max(500),
+        reviewNotes: z.string().trim().min(1).max(500),
       }),
     )
     .mutation(async ({ ctx, input }) => {
-      await rejectClaimRequest(
-        input.claimRequestId,
-        ctx.user.id,
-        input.reviewNotes,
-        "rejected",
+      try {
+        await rejectClaimRequest({
+          claimRequestId: input.claimRequestId,
+          adminId: ctx.user.id,
+          reviewNotes: input.reviewNotes,
+        });
+      } catch (error) {
+        return toTrpcError(error);
+      }
+      return { success: true };
+    }),
+
+  listConflicts: adminProcedure
+    .input(
+      pageInput.extend({
+        status: z.enum(["open", "transferred", "kept"]).default("open"),
+      }),
+    )
+    .query(async ({ ctx, input }) => {
+      const where = { status: input.status };
+      const [rows, total] = await Promise.all([
+        ctx.prisma.ownershipConflict.findMany({
+          where,
+          include: {
+            creatorProfile: {
+              select: {
+                id: true,
+                displayName: true,
+                slug: true,
+                totalFollowers: true,
+                claimedAt: true,
+                user: { select: { id: true, email: true, name: true } },
+              },
+            },
+            challenger: { select: { id: true, email: true, name: true } },
+          },
+          orderBy: { createdAt: input.status === "open" ? "asc" : "desc" },
+          skip: (input.page - 1) * input.limit,
+          take: input.limit,
+        }),
+        ctx.prisma.ownershipConflict.count({ where }),
+      ]);
+
+      // How the current owner got the profile: the evidence an admin weighs.
+      const approvals = await ctx.prisma.claimRequest.findMany({
+        where: {
+          status: "approved",
+          OR: rows
+            .filter((row) => row.creatorProfile.user)
+            .map((row) => ({
+              creatorProfileId: row.creatorProfileId,
+              userId: row.creatorProfile.user!.id,
+            })),
+        },
+        select: {
+          creatorProfileId: true,
+          method: true,
+          evidenceUrls: true,
+          claimantNotes: true,
+        },
+        orderBy: { resolvedAt: "desc" },
+      });
+      const approvalByProfile = new Map(
+        approvals.map((a) => [a.creatorProfileId, a]),
       );
 
-      logAudit({
-        userId: ctx.user.id,
-        action: "claim.reject",
-        targetType: "ClaimRequest",
-        targetId: input.claimRequestId,
-        metadata: { reviewNotes: input.reviewNotes },
-      });
+      return {
+        total,
+        items: rows.map((row) => ({
+          id: row.id,
+          status: row.status,
+          platform: row.platform,
+          createdAt: row.createdAt,
+          resolvedAt: row.resolvedAt,
+          resolutionNotes: row.resolutionNotes,
+          profile: {
+            id: row.creatorProfile.id,
+            displayName: row.creatorProfile.displayName,
+            slug: row.creatorProfile.slug,
+            totalFollowers: row.creatorProfile.totalFollowers.toString(),
+            claimedAt: row.creatorProfile.claimedAt,
+          },
+          owner: row.creatorProfile.user,
+          ownerApproval: approvalByProfile.get(row.creatorProfileId) ?? null,
+          challenger: row.challenger,
+        })),
+      };
+    }),
 
+  resolveConflict: adminProcedure
+    .input(
+      z.object({
+        conflictId: z.string().uuid(),
+        action: z.enum(["transfer", "keep"]),
+        notes: z.string().trim().max(500).optional(),
+      }),
+    )
+    .mutation(async ({ ctx, input }) => {
+      try {
+        await resolveOwnershipConflict({
+          conflictId: input.conflictId,
+          action: input.action,
+          adminId: ctx.user.id,
+          notes: input.notes || undefined,
+        });
+      } catch (error) {
+        return toTrpcError(error);
+      }
+      return { success: true };
+    }),
+
+  /** Support tool: remove the owner of a profile so it can be claimed again. */
+  releaseProfile: adminProcedure
+    .input(
+      z.object({
+        slug: z.string().trim().min(1).max(100),
+        reason: z.string().trim().min(3).max(500),
+      }),
+    )
+    .mutation(async ({ ctx, input }) => {
+      const profile = await ctx.prisma.creatorProfile.findUnique({
+        where: { slug: input.slug },
+        select: { id: true, userId: true },
+      });
+      if (!profile) {
+        throw new TRPCError({
+          code: "NOT_FOUND",
+          message: `No profile with the address "${input.slug}".`,
+        });
+      }
+      if (!profile.userId) {
+        throw new TRPCError({
+          code: "BAD_REQUEST",
+          message: "This profile has no owner.",
+        });
+      }
+      await releaseOwnership({
+        profileId: profile.id,
+        actorId: ctx.user.id,
+        reason: input.reason,
+      });
       return { success: true };
     }),
 });

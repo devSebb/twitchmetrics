@@ -4,8 +4,13 @@ import { useState } from "react";
 import { useRouter } from "next/navigation";
 import { SearchBar } from "@/components/search";
 import { Button, Card } from "@/components/ui";
-import { trpc } from "@/lib/trpc";
+import { PLATFORM_CONFIG } from "@/lib/constants/platforms";
+import { describeConnectOutcome } from "@/lib/connect-outcome";
+import { takeDestination } from "@/lib/pending-destination";
+import { trpc, type RouterOutputs } from "@/lib/trpc";
 import { RolePicker, type OnboardingRole } from "./RolePicker";
+
+type OnboardingResult = RouterOutputs["auth"]["completeOnboarding"];
 
 type OnboardingWizardProps = {
   initialName: string | null;
@@ -23,8 +28,15 @@ export function OnboardingWizard({
   const [role, setRole] = useState<OnboardingRole>(initialRole);
   const [name, setName] = useState(initialName ?? "");
   const [error, setError] = useState<string | null>(null);
+  const [result, setResult] = useState<OnboardingResult | null>(null);
 
   const completeOnboarding = trpc.auth.completeOnboarding.useMutation();
+
+  /** Back to where the visitor was heading before sign-up, or the dashboard. */
+  function finish() {
+    router.push(takeDestination());
+    router.refresh();
+  }
 
   function selectRole(nextRole: OnboardingRole) {
     setError(null);
@@ -40,13 +52,16 @@ export function OnboardingWizard({
     }
     setError(null);
     try {
-      await completeOnboarding.mutateAsync({ name: trimmed, role });
+      const completed = await completeOnboarding.mutateAsync({
+        name: trimmed,
+        role,
+      });
       if (role === "creator") {
+        setResult(completed);
         setStep(3);
         return;
       }
-      router.push("/dashboard/home");
-      router.refresh();
+      finish();
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "Failed to save name.");
     }
@@ -104,32 +119,55 @@ export function OnboardingWizard({
     );
   }
 
+  // Step 3, creators only: what their sign-up login meant for their profile.
+  const connection = result?.connections.find((entry) =>
+    ["claimed", "created", "conflict", "pending_review"].includes(
+      entry.outcome,
+    ),
+  );
+  const connectionMessage = connection
+    ? describeConnectOutcome(
+        connection.outcome,
+        PLATFORM_CONFIG[connection.platform].name,
+      )
+    : null;
+
+  if (connectionMessage) {
+    return (
+      <Card appearance="noticed" className="space-y-4">
+        <h2 className="font-display text-2xl font-bold tracking-tight text-n-ink">
+          {connection?.outcome === "claimed"
+            ? `Welcome, ${result?.profile?.displayName ?? name}`
+            : "You're all set"}
+        </h2>
+        <p className="text-sm text-n-slate">{connectionMessage.text}</p>
+        <Button appearance="noticed" onClick={finish}>
+          Continue
+        </Button>
+      </Card>
+    );
+  }
+
   return (
     <Card appearance="noticed" className="space-y-4">
       <h2 className="font-display text-2xl font-bold tracking-tight text-n-ink">
         Already tracked by Noticed?
       </h2>
       <p className="text-sm text-n-slate">
-        If we&apos;ve already been importing your channel data, you can merge it
-        with your account. You can always do this later from your dashboard.
+        If your channel is already on Noticed, find it and confirm it&apos;s
+        yours. You can also do this later from your dashboard.
       </p>
       <SearchBar mode="full" appearance="noticed" />
       <div className="flex flex-wrap gap-3">
-        <Button
-          appearance="noticed"
-          onClick={() => {
-            router.push("/dashboard/home");
-            router.refresh();
-          }}
-        >
-          Go to dashboard
+        <Button appearance="noticed" onClick={finish}>
+          Continue
         </Button>
         <Button
           appearance="noticed"
           variant="secondary"
           onClick={() => router.push("/dashboard/claim")}
         >
-          Search for existing profile
+          Find my profile
         </Button>
       </div>
     </Card>

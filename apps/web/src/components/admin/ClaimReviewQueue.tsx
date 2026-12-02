@@ -5,6 +5,7 @@ import { QueryError } from "@/components/ui/QueryError";
 import { useDialogFocus } from "@/hooks/useDialogFocus";
 import { trpc } from "@/lib/trpc";
 import { Button, Card, Skeleton } from "@/components/ui";
+import { OwnershipConflicts } from "./OwnershipConflicts";
 
 type ClaimStatus = "pending" | "approved" | "rejected" | "expired";
 
@@ -28,6 +29,7 @@ type ClaimItem = {
   status: ClaimStatus;
   method: string;
   evidenceUrls: string[];
+  claimantNotes: string | null;
   reviewNotes: string | null;
   creatorProfile: {
     id: string;
@@ -160,6 +162,13 @@ function ClaimDetailPanel({
             </div>
           </div>
 
+          <div>
+            <p className="text-xs uppercase text-n-slate">Claimant notes</p>
+            <p className="mt-1 whitespace-pre-wrap text-sm text-n-ink">
+              {claim.claimantNotes ?? "None"}
+            </p>
+          </div>
+
           {isPending && (
             <div className="space-y-2 border-t border-n-line pt-4">
               <textarea
@@ -200,6 +209,7 @@ function ClaimDetailPanel({
 
 export function ClaimReviewQueue() {
   const [status, setStatus] = useState<ClaimStatus>("pending");
+  const [showConflicts, setShowConflicts] = useState(false);
   const [page, setPage] = useState(1);
   const [selectedClaim, setSelectedClaim] = useState<ClaimItem | null>(null);
   const [bulkSelected, setBulkSelected] = useState<Set<string>>(new Set());
@@ -212,19 +222,21 @@ export function ClaimReviewQueue() {
       limit: 20,
     });
 
+  const conflictCount = trpc.claim.pendingCounts.useQuery().data?.conflicts;
+
+  const afterDecision = async () => {
+    await Promise.all([
+      utils.admin.getClaimQueue.invalidate(),
+      utils.claim.pendingCounts.invalidate(),
+    ]);
+    setSelectedClaim(null);
+    setBulkSelected(new Set());
+  };
   const approveMutation = trpc.claim.approve.useMutation({
-    onSuccess: async () => {
-      await utils.admin.getClaimQueue.invalidate();
-      setSelectedClaim(null);
-      setBulkSelected(new Set());
-    },
+    onSuccess: afterDecision,
   });
   const rejectMutation = trpc.claim.reject.useMutation({
-    onSuccess: async () => {
-      await utils.admin.getClaimQueue.invalidate();
-      setSelectedClaim(null);
-      setBulkSelected(new Set());
-    },
+    onSuccess: afterDecision,
   });
 
   const items = (data?.items ?? []) as ClaimItem[];
@@ -262,14 +274,15 @@ export function ClaimReviewQueue() {
           <button
             key={tab.value}
             type="button"
-            aria-pressed={status === tab.value}
+            aria-pressed={!showConflicts && status === tab.value}
             onClick={() => {
+              setShowConflicts(false);
               setStatus(tab.value);
               setPage(1);
               setBulkSelected(new Set());
             }}
             className={`rounded-lg px-3 py-1.5 text-sm font-medium transition-colors ${
-              status === tab.value
+              !showConflicts && status === tab.value
                 ? "bg-n-red text-white"
                 : "text-n-slate hover:text-n-ink"
             }`}
@@ -277,118 +290,135 @@ export function ClaimReviewQueue() {
             {tab.label}
           </button>
         ))}
+        <button
+          type="button"
+          aria-pressed={showConflicts}
+          onClick={() => setShowConflicts(true)}
+          className={`rounded-lg px-3 py-1.5 text-sm font-medium transition-colors ${
+            showConflicts
+              ? "bg-n-red text-white"
+              : "text-n-slate hover:text-n-ink"
+          }`}
+        >
+          Conflicts{conflictCount ? ` (${conflictCount})` : ""}
+        </button>
       </div>
 
-      {/* Bulk actions */}
-      {status === "pending" && bulkSelected.size > 0 && (
-        <div className="flex items-center gap-3 rounded-lg border border-n-line bg-n-surface px-4 py-2">
-          <span className="text-sm text-n-ink">
-            {bulkSelected.size} selected
-          </span>
-          <Button
-            size="sm"
-            onClick={() => {
-              void bulkApprove();
-            }}
-            disabled={approveMutation.isPending}
-          >
-            Approve All Selected
-          </Button>
-          <button
-            type="button"
-            onClick={() => setBulkSelected(new Set())}
-            className="text-xs text-n-slate hover:text-n-ink"
-          >
-            Clear
-          </button>
-        </div>
-      )}
+      {showConflicts && <OwnershipConflicts />}
+      {!showConflicts && (
+        <>
+          {/* Bulk actions */}
+          {status === "pending" && bulkSelected.size > 0 && (
+            <div className="flex items-center gap-3 rounded-lg border border-n-line bg-n-surface px-4 py-2">
+              <span className="text-sm text-n-ink">
+                {bulkSelected.size} selected
+              </span>
+              <Button
+                size="sm"
+                onClick={() => {
+                  void bulkApprove();
+                }}
+                disabled={approveMutation.isPending}
+              >
+                Approve All Selected
+              </Button>
+              <button
+                type="button"
+                onClick={() => setBulkSelected(new Set())}
+                className="text-xs text-n-slate hover:text-n-ink"
+              >
+                Clear
+              </button>
+            </div>
+          )}
 
-      <div className="text-xs text-n-slate">
-        {total} claim{total !== 1 ? "s" : ""}
-      </div>
+          <div className="text-xs text-n-slate">
+            {total} claim{total !== 1 ? "s" : ""}
+          </div>
 
-      {isError ? (
-        <QueryError label="claims" onRetry={() => void refetch()} />
-      ) : isLoading ? (
-        <div className="space-y-3">
-          {Array.from({ length: 5 }).map((_, i) => (
-            <Skeleton key={i} className="h-20" />
-          ))}
-        </div>
-      ) : items.length === 0 ? (
-        <Card className="py-8 text-center">
-          <p className="text-sm text-n-slate">No {status} claims.</p>
-        </Card>
-      ) : (
-        <div className="space-y-3">
-          {items.map((claim) => (
-            <div
-              key={claim.id}
-              className="rounded-xl border border-n-line bg-white p-4 hover:border-n-control"
-            >
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-3">
-                  {status === "pending" && (
-                    <input
-                      type="checkbox"
-                      aria-label={`Select claim for ${claim.creatorProfile.displayName}`}
-                      checked={bulkSelected.has(claim.id)}
-                      onClick={(e) => e.stopPropagation()}
-                      onChange={() => toggleBulk(claim.id)}
-                      className="h-4 w-4 rounded"
-                    />
-                  )}
-                  <div>
-                    <button
-                      type="button"
-                      onClick={() => setSelectedClaim(claim)}
-                      className="text-left text-sm font-semibold text-n-ink underline underline-offset-4"
-                    >
-                      {claim.creatorProfile.displayName}
-                    </button>
-                    <p className="text-xs text-n-slate">
-                      by {claim.user.name ?? "Unknown"} · {claim.method}
-                    </p>
+          {isError ? (
+            <QueryError label="claims" onRetry={() => void refetch()} />
+          ) : isLoading ? (
+            <div className="space-y-3">
+              {Array.from({ length: 5 }).map((_, i) => (
+                <Skeleton key={i} className="h-20" />
+              ))}
+            </div>
+          ) : items.length === 0 ? (
+            <Card className="py-8 text-center">
+              <p className="text-sm text-n-slate">No {status} claims.</p>
+            </Card>
+          ) : (
+            <div className="space-y-3">
+              {items.map((claim) => (
+                <div
+                  key={claim.id}
+                  className="rounded-xl border border-n-line bg-white p-4 hover:border-n-control"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-3">
+                      {status === "pending" && (
+                        <input
+                          type="checkbox"
+                          aria-label={`Select claim for ${claim.creatorProfile.displayName}`}
+                          checked={bulkSelected.has(claim.id)}
+                          onClick={(e) => e.stopPropagation()}
+                          onChange={() => toggleBulk(claim.id)}
+                          className="h-4 w-4 rounded"
+                        />
+                      )}
+                      <div>
+                        <button
+                          type="button"
+                          onClick={() => setSelectedClaim(claim)}
+                          className="text-left text-sm font-semibold text-n-ink underline underline-offset-4"
+                        >
+                          {claim.creatorProfile.displayName}
+                        </button>
+                        <p className="text-xs text-n-slate">
+                          by {claim.user.name ?? "Unknown"} · {claim.method}
+                        </p>
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <span
+                        className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${STATUS_COLORS[claim.status]}`}
+                      >
+                        {claim.status}
+                      </span>
+                      <span className="text-xs text-n-slate">
+                        {new Date(claim.createdAt).toLocaleDateString()}
+                      </span>
+                    </div>
                   </div>
                 </div>
-                <div className="flex items-center gap-2">
-                  <span
-                    className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${STATUS_COLORS[claim.status]}`}
-                  >
-                    {claim.status}
-                  </span>
-                  <span className="text-xs text-n-slate">
-                    {new Date(claim.createdAt).toLocaleDateString()}
-                  </span>
-                </div>
-              </div>
+              ))}
             </div>
-          ))}
-        </div>
-      )}
+          )}
 
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <button
-          type="button"
-          onClick={() => setPage((v) => Math.max(1, v - 1))}
-          disabled={page <= 1}
-          className="rounded-lg border border-n-line bg-n-surface px-3 py-2 text-sm text-n-ink disabled:cursor-not-allowed disabled:opacity-50"
-        >
-          Previous
-        </button>
-        <p className="text-sm text-n-slate">
-          Page {page} of {pageCount}
-        </p>
-        <button
-          type="button"
-          onClick={() => setPage((v) => Math.min(pageCount, v + 1))}
-          disabled={page >= pageCount}
-          className="rounded-lg border border-n-line bg-n-surface px-3 py-2 text-sm text-n-ink disabled:cursor-not-allowed disabled:opacity-50"
-        >
-          Next
-        </button>
-      </div>
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <button
+              type="button"
+              onClick={() => setPage((v) => Math.max(1, v - 1))}
+              disabled={page <= 1}
+              className="rounded-lg border border-n-line bg-n-surface px-3 py-2 text-sm text-n-ink disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              Previous
+            </button>
+            <p className="text-sm text-n-slate">
+              Page {page} of {pageCount}
+            </p>
+            <button
+              type="button"
+              onClick={() => setPage((v) => Math.min(pageCount, v + 1))}
+              disabled={page >= pageCount}
+              className="rounded-lg border border-n-line bg-n-surface px-3 py-2 text-sm text-n-ink disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              Next
+            </button>
+          </div>
+        </>
+      )}
 
       {selectedClaim && (
         <ClaimDetailPanel

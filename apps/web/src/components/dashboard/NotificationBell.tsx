@@ -23,15 +23,19 @@ export function NotificationBell({
   const wrapperRef = useRef<HTMLDivElement>(null);
   const utils = trpc.useUtils();
 
-  // Admin claims (preserves existing DashboardNavbar:47-51 behavior).
-  const adminClaimsQuery = trpc.claim.listPending.useQuery(
-    { page: 1, limit: 1 },
-    {
-      enabled: userRole === "admin",
-      refetchInterval: POLL_INTERVAL_MS,
-      refetchOnWindowFocus: true,
-    },
-  );
+  // Admin: claims waiting for review and ownership conflicts.
+  const adminClaimsQuery = trpc.claim.pendingCounts.useQuery(undefined, {
+    enabled: userRole === "admin",
+    refetchInterval: POLL_INTERVAL_MS,
+    refetchOnWindowFocus: true,
+  });
+
+  // The user's own claims: decisions from the last two weeks.
+  const updatesQuery = trpc.claim.myUpdates.useQuery(undefined, {
+    enabled: userRole !== "talent_manager",
+    refetchInterval: POLL_INTERVAL_MS,
+    refetchOnWindowFocus: true,
+  });
 
   // Creator roster invites — only enabled when the user owns a creator profile.
   const inviteQuery = trpc.rosterInvite.listForCurrentUser.useQuery(undefined, {
@@ -40,7 +44,27 @@ export function NotificationBell({
     refetchOnWindowFocus: true,
   });
 
-  const adminCount = adminClaimsQuery.data?.total ?? 0;
+  const adminClaims = adminClaimsQuery.data?.claims ?? 0;
+  const adminConflicts = adminClaimsQuery.data?.conflicts ?? 0;
+  const adminCount = adminClaims + adminConflicts;
+  const claimUpdates = [
+    ...(updatesQuery.data?.claims ?? []).map((claim) => ({
+      id: claim.id,
+      text:
+        claim.status === "approved"
+          ? `Your claim for ${claim.creatorProfile.displayName} was approved.`
+          : `Your claim for ${claim.creatorProfile.displayName} was not approved.`,
+    })),
+    ...(updatesQuery.data?.conflicts ?? []).map((conflict) => ({
+      id: conflict.id,
+      text:
+        conflict.status === "open"
+          ? `We're reviewing who manages ${conflict.creatorProfile.displayName}.`
+          : conflict.status === "transferred"
+            ? `${conflict.creatorProfile.displayName} was moved to your account.`
+            : `Review closed: ${conflict.creatorProfile.displayName} stays with its current account.`,
+    })),
+  ];
   const invites = inviteQuery.data ?? [];
   const inviteCount = invites.length;
   const totalCount = adminCount + inviteCount;
@@ -200,8 +224,17 @@ export function NotificationBell({
                   className="block border-b border-n-surface px-4 py-3 transition-colors hover:bg-n-surface last:border-b-0"
                 >
                   <p className="text-xs text-n-ink">
-                    <span className="font-semibold">{adminCount}</span> claim
-                    {adminCount === 1 ? "" : "s"} awaiting review
+                    <span className="font-semibold">{adminClaims}</span> claim
+                    {adminClaims === 1 ? "" : "s"} awaiting review
+                    {adminConflicts > 0 && (
+                      <>
+                        {" · "}
+                        <span className="font-semibold">
+                          {adminConflicts}
+                        </span>{" "}
+                        ownership conflict{adminConflicts === 1 ? "" : "s"}
+                      </>
+                    )}
                   </p>
                   <p className="mt-0.5 text-[10px] text-n-slate">
                     Open claim queue →
@@ -210,8 +243,25 @@ export function NotificationBell({
               </div>
             )}
 
+            {/* The user's own claim decisions */}
+            {claimUpdates.length > 0 && (
+              <div>
+                <p className="px-4 pt-3 pb-1 text-[10px] font-medium uppercase tracking-wider text-n-slate">
+                  Your claims
+                </p>
+                {claimUpdates.map((update) => (
+                  <p
+                    key={update.id}
+                    className="border-b border-n-surface px-4 py-3 text-xs text-n-ink last:border-b-0"
+                  >
+                    {update.text}
+                  </p>
+                ))}
+              </div>
+            )}
+
             {/* Empty state */}
-            {totalCount === 0 && (
+            {totalCount === 0 && claimUpdates.length === 0 && (
               <div
                 className={cn("px-4 py-8 text-center", "text-xs text-n-slate")}
               >

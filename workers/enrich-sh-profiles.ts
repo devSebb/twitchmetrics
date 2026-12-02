@@ -561,13 +561,29 @@ const SAVED_GAME_TABLE = "sh_enrich_saved_game_scratch";
  * statement and never leaks to other clients (a plain SET is lost when the
  * connection is swapped, and through the pooler it sticks to a shared backend).
  */
-async function runLong(sql: string): Promise<number> {
-  const [, n] = await prisma.$transaction([
+async function runLong(
+  sql: string,
+  opts: { noNestedLoops?: boolean } = {},
+): Promise<number> {
+  const results = await prisma.$transaction([
     prisma.$executeRawUnsafe(`SET LOCAL statement_timeout = '20min'`),
+    ...(opts.noNestedLoops
+      ? [prisma.$executeRawUnsafe(`SET LOCAL enable_nestloop = off`)]
+      : []),
     prisma.$executeRawUnsafe(sql),
   ]);
-  return n;
+  return results[results.length - 1] as number;
 }
+
+/**
+ * For the two statements that join every rollup row to game_slug by its
+ * normalised name. Postgres expects one row from game_slug (it has ~2,400)
+ * and from 2026-12-02 chose a nested loop: 4.7 million rollup rows, each
+ * compared by regexp with every name, and the statement ran into the
+ * 20-minute timeout where it had taken 3 minutes. Without nested loops it
+ * hashes the names once.
+ */
+const GAME_NAME_JOIN = { noNestedLoops: true };
 
 async function dropScratchTables(): Promise<void> {
   await prisma.$executeRawUnsafe(`DROP TABLE IF EXISTS ${ACTIVITY_TABLE}`);
@@ -595,7 +611,8 @@ async function activityPass() {
   // covers them too (30,353 of the 42,248 API-born listed profiles have rollups
   // in the last 30 days) and these fields are derived, so the freshest source
   // should win. Claimed profiles stay out: enrich-claimed-profiles owns those.
-  await runLong(`
+  await runLong(
+    `
     CREATE UNLOGGED TABLE ${ACTIVITY_TABLE} AS
     WITH owned AS (
       SELECT cp.id FROM "CreatorProfile" cp WHERE ${UNCLAIMED_SQL}
@@ -633,7 +650,9 @@ async function activityPass() {
     SELECT a.id, a.last_stream_at, a.active30, t."gameName" AS game_name, t.slug AS game_slug
     FROM act a
     LEFT JOIN top t ON t.id = a.id
-  `);
+  `,
+    GAME_NAME_JOIN,
+  );
   const stats = await prisma.$queryRawUnsafe<
     { n: bigint; with_game: bigint; with_slug: bigint; active30: bigint }[]
   >(`
@@ -646,7 +665,8 @@ async function activityPass() {
   // the saved name by the same rule. Which platform a saved name came from
   // isn't recorded, so a video category only counts as YouTube's on a profile
   // with no other platform.
-  await runLong(`
+  await runLong(
+    `
     CREATE UNLOGGED TABLE ${SAVED_GAME_TABLE} AS
     WITH ${gameSlugCtes()}
     SELECT cp.id,
@@ -665,7 +685,9 @@ async function activityPass() {
       AND t.game_name IS NULL
       AND (cp."primaryGameSlug" IS DISTINCT FROM gs.slug
         OR cp."primaryGameName" IS DISTINCT FROM COALESCE(BTRIM(gm.name), cp."primaryGameName"))
-  `);
+  `,
+    GAME_NAME_JOIN,
+  );
   const savedStats = await prisma.$queryRawUnsafe<
     { n: bigint; linked: bigint; corrected: bigint; cleared: bigint }[]
   >(`

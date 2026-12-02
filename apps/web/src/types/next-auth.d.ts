@@ -6,6 +6,8 @@ declare module "next-auth" {
       id: string;
       role: string;
       hasCompletedOnboarding: boolean;
+      /** False only for an email sign-up that has not confirmed its email. */
+      emailConfirmed: boolean;
     } & DefaultSession["user"];
   }
 
@@ -20,5 +22,6 @@ declare module "next-auth/jwt" {
     id?: string;
     role?: string;
     hasCompletedOnboarding?: boolean;
+    emailVerified?: boolean;
   }
 }

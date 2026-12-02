@@ -4,6 +4,7 @@ import { FormEvent, useMemo, useState } from "react";
 import { signIn } from "next-auth/react";
 import { useRouter } from "next/navigation";
 import type { OnboardingRole } from "@/components/onboarding";
+import { rememberDestination } from "@/lib/pending-destination";
 
 type RegisterFormProps = {
   callbackUrl?: string;
@@ -61,6 +62,9 @@ export function RegisterForm({
       setIsSubmitting(false);
       return;
     }
+
+    // Email confirmation and onboarding come first; they return here after.
+    rememberDestination(callbackUrl);
 
     const result = await signIn("credentials", {
       email: email.trim().toLowerCase(),

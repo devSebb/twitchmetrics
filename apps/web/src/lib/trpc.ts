@@ -1,10 +1,14 @@
-"use client"
+"use client";
 
-import { createTRPCReact, httpBatchLink } from "@trpc/react-query"
-import superjson from "superjson"
-import type { AppRouter } from "@/server/trpc/routers"
+import { createTRPCReact, httpBatchLink } from "@trpc/react-query";
+import type { inferRouterOutputs } from "@trpc/server";
+import superjson from "superjson";
+import type { AppRouter } from "@/server/trpc/routers";
 
-export const trpc = createTRPCReact<AppRouter>()
+export const trpc = createTRPCReact<AppRouter>();
+
+/** Return types of the API, for typing component state. */
+export type RouterOutputs = inferRouterOutputs<AppRouter>;
 
 export function getTRPCClient() {
   return trpc.createClient({
@@ -14,5 +18,5 @@ export function getTRPCClient() {
         transformer: superjson,
       }),
     ],
-  })
+  });
 }

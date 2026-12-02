@@ -1,330 +1,246 @@
-import { randomBytes } from "node:crypto";
-import {
-  prisma,
-  type ClaimMethod,
-  type ClaimStatus,
-  type Platform,
-} from "@twitchmetrics/database";
-import { inngest } from "@/inngest/client";
-import { transitionProfileState } from "./profile-state";
+import { Redis } from "@upstash/redis";
+import { Ratelimit } from "@upstash/ratelimit";
+import { prisma } from "@twitchmetrics/database";
+import { logAudit } from "./audit";
+import { notifyUser } from "./claim-notifications";
+import { isStarterProfile, takeOwnership } from "./ownership";
 
-type InitiateClaimInput = {
-  userId: string;
-  creatorProfileId: string;
-  method: ClaimMethod;
-  platform: Platform;
-  evidenceUrls?: string[] | undefined;
+/**
+ * Manual review: the fallback for a creator who cannot sign in with the
+ * channel's own Twitch, Kick or YouTube account. They send evidence, an
+ * admin approves or rejects. Approval goes through takeOwnership like every
+ * other way of becoming an owner.
+ */
+
+export const MAX_PENDING_CLAIMS = 3;
+export const MAX_EVIDENCE_URLS = 5;
+
+export type ClaimErrorCode =
+  | "rate_limited"
+  | "manager_account"
+  | "too_many_pending"
+  | "profile_not_found"
+  | "already_yours"
+  | "owned_by_other"
+  | "owns_another_profile"
+  | "not_pending";
+
+const CLAIM_ERROR_MESSAGES: Record<ClaimErrorCode, string> = {
+  rate_limited: "Too many claim attempts. Please try again later.",
+  manager_account: "Talent manager accounts cannot claim a creator profile.",
+  too_many_pending: `You already have ${MAX_PENDING_CLAIMS} claims waiting for review.`,
+  profile_not_found: "Creator profile not found.",
+  already_yours: "You already manage this profile.",
+  owned_by_other:
+    "This profile is managed by another account. Sign in with the channel's own Twitch, Kick or YouTube account and our team will review it.",
+  owns_another_profile: "Your account already manages a creator profile.",
+  not_pending: "This claim has already been decided.",
 };
 
-type InitiateClaimResult =
-  | { status: "auto_approved"; claimRequestId: string }
-  | { status: "pending"; claimRequestId: string; challengeCode?: string }
-  | { status: "rejected"; reason: string };
+export class ClaimError extends Error {
+  readonly code: ClaimErrorCode;
 
-const PROVIDER_BY_PLATFORM: Partial<Record<Platform, string>> = {
-  twitch: "twitch",
-  youtube: "google",
-  x: "twitter",
-  instagram: "instagram",
-  tiktok: "tiktok",
-};
-
-function generateChallengeCode(): string {
-  return `tm-verify-${randomBytes(6).toString("hex")}`;
-}
-
-export async function approveClaimRequest(
-  claimRequestId: string,
-  triggeredBy: string,
-): Promise<void> {
-  const claim = await prisma.claimRequest.findUnique({
-    where: { id: claimRequestId },
-    select: {
-      id: true,
-      creatorProfileId: true,
-      userId: true,
-      status: true,
-    },
-  });
-  if (!claim) {
-    throw new Error("Claim request not found");
-  }
-
-  if (claim.status !== "approved") {
-    const reviewedFields =
-      triggeredBy === "system"
-        ? { reviewedBy: null, reviewedAt: null as Date | null }
-        : { reviewedBy: triggeredBy, reviewedAt: new Date() };
-
-    await prisma.claimRequest.update({
-      where: { id: claim.id },
-      data: {
-        status: "approved",
-        resolvedAt: new Date(),
-        ...reviewedFields,
-      },
-    });
-  }
-
-  const profile = await prisma.creatorProfile.findUnique({
-    where: { id: claim.creatorProfileId },
-    select: { state: true },
-  });
-
-  if (!profile) {
-    throw new Error("Creator profile not found");
-  }
-
-  if (profile.state === "unclaimed") {
-    await transitionProfileState(
-      claim.creatorProfileId,
-      "pending_claim",
-      triggeredBy,
-    );
-    await transitionProfileState(
-      claim.creatorProfileId,
-      "claimed",
-      triggeredBy,
-      {
-        ownerUserId: claim.userId,
-      },
-    );
-    // Auto-promote claimed creator to Tier 1 for higher snapshot frequency
-    await prisma.creatorProfile.update({
-      where: { id: claim.creatorProfileId },
-      data: { snapshotTier: "tier1" },
-    });
-    await inngest.send({
-      name: "claim/approved",
-      data: {
-        creatorProfileId: claim.creatorProfileId,
-        userId: claim.userId,
-      },
-    });
-    return;
-  }
-
-  if (profile.state === "pending_claim") {
-    await transitionProfileState(
-      claim.creatorProfileId,
-      "claimed",
-      triggeredBy,
-      {
-        ownerUserId: claim.userId,
-      },
-    );
-    // Auto-promote claimed creator to Tier 1 for higher snapshot frequency
-    await prisma.creatorProfile.update({
-      where: { id: claim.creatorProfileId },
-      data: { snapshotTier: "tier1" },
-    });
-    await inngest.send({
-      name: "claim/approved",
-      data: {
-        creatorProfileId: claim.creatorProfileId,
-        userId: claim.userId,
-      },
-    });
-    return;
+  constructor(code: ClaimErrorCode) {
+    super(CLAIM_ERROR_MESSAGES[code]);
+    this.name = "ClaimError";
+    this.code = code;
   }
 }
 
-export async function rejectClaimRequest(
-  claimRequestId: string,
-  triggeredBy: string,
-  reviewNotes?: string,
-  status: ClaimStatus = "rejected",
-): Promise<void> {
-  const claim = await prisma.claimRequest.findUnique({
-    where: { id: claimRequestId },
-    select: {
-      id: true,
-      creatorProfileId: true,
-    },
-  });
+const redis =
+  process.env.UPSTASH_REDIS_REST_URL && process.env.UPSTASH_REDIS_REST_TOKEN
+    ? new Redis({
+        url: process.env.UPSTASH_REDIS_REST_URL,
+        token: process.env.UPSTASH_REDIS_REST_TOKEN,
+      })
+    : null;
 
-  if (!claim) {
-    throw new Error("Claim request not found");
-  }
+const submitLimiter = redis
+  ? new Ratelimit({
+      redis,
+      limiter: Ratelimit.slidingWindow(5, "3600 s"),
+      prefix: "ratelimit:claims:ip",
+    })
+  : null;
 
-  const reviewedFields =
-    triggeredBy === "system"
-      ? { reviewedBy: null, reviewedAt: null as Date | null }
-      : { reviewedBy: triggeredBy, reviewedAt: new Date() };
-
-  await prisma.claimRequest.update({
-    where: { id: claim.id },
-    data: {
-      status,
-      reviewNotes: reviewNotes ?? null,
-      ...reviewedFields,
-      resolvedAt: new Date(),
-    },
-  });
-
-  const profile = await prisma.creatorProfile.findUnique({
-    where: { id: claim.creatorProfileId },
-    select: { state: true },
-  });
-
-  if (profile?.state === "pending_claim") {
-    await transitionProfileState(
-      claim.creatorProfileId,
-      "unclaimed",
-      triggeredBy,
-    );
+async function withinRateLimit(clientIp: string): Promise<boolean> {
+  if (!submitLimiter) return true;
+  try {
+    return (await submitLimiter.limit(clientIp || "unknown")).success;
+  } catch {
+    // The limiter backend being down must not stop real claims.
+    return true;
   }
 }
 
-async function createClaimRequest(input: {
+export async function submitManualReview(input: {
   userId: string;
   creatorProfileId: string;
-  method: ClaimMethod;
-  platform: Platform;
-  status: ClaimStatus;
-  challengeCode?: string;
-  challengeExpiresAt?: Date;
-  evidenceUrls?: string[];
-  reviewNotes?: string;
-}): Promise<string> {
+  evidenceUrls: string[];
+  notes: string | null;
+  clientIp: string;
+}): Promise<{ claimRequestId: string }> {
+  if (!(await withinRateLimit(input.clientIp))) {
+    throw new ClaimError("rate_limited");
+  }
+
+  const [user, profile, ownProfile] = await Promise.all([
+    prisma.user.findUnique({
+      where: { id: input.userId },
+      select: { role: true },
+    }),
+    prisma.creatorProfile.findUnique({
+      where: { id: input.creatorProfileId },
+      select: {
+        id: true,
+        userId: true,
+        mergedIntoId: true,
+        primaryPlatform: true,
+      },
+    }),
+    prisma.creatorProfile.findUnique({
+      where: { userId: input.userId },
+      select: {
+        catalogSource: true,
+        platformAccounts: {
+          select: { platform: true, discoverySource: true },
+        },
+      },
+    }),
+  ]);
+
+  if (!user || user.role === "talent_manager") {
+    throw new ClaimError("manager_account");
+  }
+  if (!profile || profile.mergedIntoId) {
+    throw new ClaimError("profile_not_found");
+  }
+  if (profile.userId === input.userId) throw new ClaimError("already_yours");
+  if (profile.userId) throw new ClaimError("owned_by_other");
+  if (ownProfile && !isStarterProfile(ownProfile)) {
+    throw new ClaimError("owns_another_profile");
+  }
+
+  const pending = await prisma.claimRequest.findMany({
+    where: { userId: input.userId, status: "pending" },
+    select: { id: true, creatorProfileId: true },
+  });
+  const sameProfile = pending.find(
+    (claim) => claim.creatorProfileId === profile.id,
+  );
+  // Submitting twice (double click, second tab) is the same request.
+  if (sameProfile) return { claimRequestId: sameProfile.id };
+  if (pending.length >= MAX_PENDING_CLAIMS) {
+    throw new ClaimError("too_many_pending");
+  }
+
   const created = await prisma.claimRequest.create({
     data: {
       userId: input.userId,
-      creatorProfileId: input.creatorProfileId,
-      method: input.method,
-      platform: input.platform,
-      status: input.status,
-      challengeCode: input.challengeCode ?? null,
-      challengeExpiresAt: input.challengeExpiresAt ?? null,
-      evidenceUrls: input.evidenceUrls ?? [],
-      reviewNotes: input.reviewNotes ?? null,
-      resolvedAt: input.status === "pending" ? null : new Date(),
-    },
-    select: { id: true },
-  });
-  return created.id;
-}
-
-async function oauthMatchForClaim(input: InitiateClaimInput): Promise<boolean> {
-  const provider = PROVIDER_BY_PLATFORM[input.platform];
-  if (!provider) return false;
-
-  const account = await prisma.account.findFirst({
-    where: {
-      userId: input.userId,
-      provider,
-    },
-    select: { providerAccountId: true },
-    orderBy: { id: "desc" },
-  });
-  if (!account?.providerAccountId) {
-    return false;
-  }
-
-  const matchingPlatformAccount = await prisma.platformAccount.findFirst({
-    where: {
-      creatorProfileId: input.creatorProfileId,
-      platform: input.platform,
-      platformUserId: account.providerAccountId,
-    },
-    select: { id: true },
-  });
-
-  return Boolean(matchingPlatformAccount);
-}
-
-async function startBioChallenge(
-  input: InitiateClaimInput,
-): Promise<InitiateClaimResult> {
-  const creatorProfile = await prisma.creatorProfile.findUnique({
-    where: { id: input.creatorProfileId },
-    select: { totalFollowers: true },
-  });
-
-  if (!creatorProfile) {
-    return { status: "rejected", reason: "Profile not found" };
-  }
-
-  if (Number(creatorProfile.totalFollowers) > 100_000) {
-    return {
-      status: "rejected",
-      reason: "OAuth required for high-value profiles",
-    };
-  }
-
-  const challengeCode = generateChallengeCode();
-  const claimRequestId = await createClaimRequest({
-    userId: input.userId,
-    creatorProfileId: input.creatorProfileId,
-    method: "bio_challenge",
-    platform: input.platform,
-    status: "pending",
-    challengeCode,
-    challengeExpiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000),
-    reviewNotes: "bio_attempts:0",
-  });
-
-  await transitionProfileState(
-    input.creatorProfileId,
-    "pending_claim",
-    input.userId,
-  );
-
-  return {
-    status: "pending",
-    claimRequestId,
-    challengeCode,
-  };
-}
-
-export async function initiateClaim(
-  input: InitiateClaimInput,
-): Promise<InitiateClaimResult> {
-  if (input.method === "oauth") {
-    const matched = await oauthMatchForClaim(input);
-    if (!matched) {
-      return {
-        status: "rejected",
-        reason:
-          "No matching connected account found. Connect the profile's platform and try again.",
-      };
-    }
-
-    const claimRequestId = await createClaimRequest({
-      userId: input.userId,
-      creatorProfileId: input.creatorProfileId,
-      method: "oauth",
-      platform: input.platform,
-      status: "approved",
-    });
-
-    await approveClaimRequest(claimRequestId, "system");
-    return { status: "auto_approved", claimRequestId };
-  }
-
-  if (input.method === "bio_challenge") {
-    return startBioChallenge(input);
-  }
-
-  if (input.method === "manual_review") {
-    const claimRequestId = await createClaimRequest({
-      userId: input.userId,
-      creatorProfileId: input.creatorProfileId,
+      creatorProfileId: profile.id,
       method: "manual_review",
-      platform: input.platform,
+      platform: profile.primaryPlatform,
       status: "pending",
-      evidenceUrls: input.evidenceUrls ?? [],
+      evidenceUrls: input.evidenceUrls.slice(0, MAX_EVIDENCE_URLS),
+      claimantNotes: input.notes,
+    },
+    select: { id: true },
+  });
+
+  logAudit({
+    userId: input.userId,
+    action: "claim.submit",
+    targetType: "ClaimRequest",
+    targetId: created.id,
+    metadata: { creatorProfileId: profile.id },
+  });
+  return { claimRequestId: created.id };
+}
+
+async function pendingClaim(claimRequestId: string) {
+  const claim = await prisma.claimRequest.findUnique({
+    where: { id: claimRequestId },
+    select: {
+      id: true,
+      status: true,
+      userId: true,
+      creatorProfileId: true,
+      creatorProfile: { select: { displayName: true } },
+    },
+  });
+  if (!claim) throw new ClaimError("profile_not_found");
+  if (claim.status !== "pending") throw new ClaimError("not_pending");
+  return claim;
+}
+
+/** Throws OwnershipError when the claimant cannot become the owner. */
+export async function approveClaimRequest(input: {
+  claimRequestId: string;
+  adminId: string;
+  reviewNotes?: string | undefined;
+}): Promise<void> {
+  const claim = await pendingClaim(input.claimRequestId);
+
+  await takeOwnership({
+    userId: claim.userId,
+    profileId: claim.creatorProfileId,
+    proof: {
+      kind: "manual_review",
+      claimRequestId: claim.id,
+      reviewerId: input.adminId,
+    },
+  });
+  if (input.reviewNotes) {
+    await prisma.claimRequest.update({
+      where: { id: claim.id },
+      data: { reviewNotes: input.reviewNotes },
     });
-    await transitionProfileState(
-      input.creatorProfileId,
-      "pending_claim",
-      input.userId,
-    );
-    return { status: "pending", claimRequestId };
   }
 
-  return {
-    status: "rejected",
-    reason: "Unsupported claim method",
-  };
+  logAudit({
+    userId: input.adminId,
+    action: "claim.approve",
+    targetType: "ClaimRequest",
+    targetId: claim.id,
+    metadata: { reviewNotes: input.reviewNotes ?? null },
+  });
+  void notifyUser(claim.userId, {
+    kind: "claim_approved",
+    profileName: claim.creatorProfile.displayName,
+  });
+}
+
+export async function rejectClaimRequest(input: {
+  claimRequestId: string;
+  adminId: string;
+  reviewNotes: string;
+}): Promise<void> {
+  const claim = await pendingClaim(input.claimRequestId);
+  const now = new Date();
+
+  // Conditional on "still pending": an approval racing this rejection wins.
+  const rejected = await prisma.claimRequest.updateMany({
+    where: { id: claim.id, status: "pending" },
+    data: {
+      status: "rejected",
+      reviewNotes: input.reviewNotes,
+      reviewedBy: input.adminId,
+      reviewedAt: now,
+      resolvedAt: now,
+    },
+  });
+  if (rejected.count !== 1) throw new ClaimError("not_pending");
+
+  logAudit({
+    userId: input.adminId,
+    action: "claim.reject",
+    targetType: "ClaimRequest",
+    targetId: claim.id,
+    metadata: { reviewNotes: input.reviewNotes },
+  });
+  void notifyUser(claim.userId, {
+    kind: "claim_rejected",
+    profileName: claim.creatorProfile.displayName,
+    reason: input.reviewNotes,
+  });
 }

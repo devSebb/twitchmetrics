@@ -1,6 +1,11 @@
 "use client";
 
 import { signIn } from "next-auth/react";
+import { PLATFORM_CONFIG } from "@/lib/constants/platforms";
+import {
+  CONNECT_TONE_CLASS,
+  describeConnectOutcome,
+} from "@/lib/connect-outcome";
 import { trpc } from "@/lib/trpc";
 import { PlatformCard } from "./PlatformCard";
 
@@ -23,6 +28,14 @@ export function ConnectionsGrid({
   const utils = trpc.useUtils();
   const { data, isLoading, isError, refetch } =
     trpc.platform.listConnections.useQuery();
+  // What the connect the visitor just came back from ended with.
+  const { data: lastConnect } = trpc.platform.lastConnectResult.useQuery();
+  const connectMessage = lastConnect
+    ? describeConnectOutcome(
+        lastConnect.outcome,
+        PLATFORM_CONFIG[lastConnect.platform].name,
+      )
+    : null;
   const disconnectMutation = trpc.platform.disconnect.useMutation({
     onSuccess: async () => {
       await utils.platform.listConnections.invalidate();
@@ -49,6 +62,14 @@ export function ConnectionsGrid({
 
   return (
     <div>
+      {connectMessage && (
+        <p
+          role="status"
+          className={`mb-6 rounded-xl border p-4 text-sm ${CONNECT_TONE_CLASS[connectMessage.tone]}`}
+        >
+          {connectMessage.text}
+        </p>
+      )}
       {disconnectMutation.error && (
         <p role="alert" className="mb-6 text-sm text-n-error">
           {disconnectMutation.error.message}

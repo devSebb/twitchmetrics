@@ -15,6 +15,10 @@ export default async function OnboardingPage() {
     redirect("/login");
   }
 
+  if (!session.user.emailConfirmed) {
+    redirect("/verify-email");
+  }
+
   if (session.user.hasCompletedOnboarding) {
     redirect("/dashboard/home");
   }

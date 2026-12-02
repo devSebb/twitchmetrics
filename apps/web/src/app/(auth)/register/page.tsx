@@ -16,7 +16,8 @@ type RegisterPageProps = {
 };
 
 function getSafeReturnTo(value?: string): string {
-  if (!value || !value.startsWith("/")) {
+  // Same-site paths only: "//host" would leave the site.
+  if (!value || !value.startsWith("/") || value.startsWith("//")) {
     return "/dashboard/home";
   }
   return value;

@@ -56,8 +56,8 @@ export function buildInviteUrl(rawToken: string): string {
 
 /* ------------------------------------------------------------------ */
 /*  Rate limiting — env-safe, fail-open                                */
-/*  Mirrors apps/web/src/server/services/claim-guards.ts:7-49 so       */
-/*  local/dev without UPSTASH_* env vars never crashes.                */
+/*  Same pattern as the claim limiter in claiming.ts, so local/dev    */
+/*  without UPSTASH_* env vars never crashes.                          */
 /* ------------------------------------------------------------------ */
 
 const redis =

@@ -13,6 +13,10 @@ export default async function DashboardLayout({
     redirect("/login");
   }
 
+  if (!session.user.emailConfirmed) {
+    redirect("/verify-email");
+  }
+
   if (!session.user.hasCompletedOnboarding) {
     redirect("/onboarding");
   }

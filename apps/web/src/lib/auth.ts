@@ -14,7 +14,11 @@ import { isOAuthProviderConfigured } from "@/lib/oauth-providers";
 import { InstagramProvider } from "@/server/auth/instagram-provider";
 import { TikTokProvider } from "@/server/auth/tiktok-provider";
 import { KickProvider } from "@/server/auth/kick-provider";
-import { connectPlatform } from "@/server/services/platform-connection";
+import { releaseUnconfirmedEmail } from "@/server/services/email-verification";
+import {
+  connectPlatform,
+  refreshStoredLogin,
+} from "@/server/services/platform-connection";
 
 const credentialsSchema = z.object({
   email: z.string().email(),
@@ -22,8 +26,14 @@ const credentialsSchema = z.object({
 });
 
 const authSecret = process.env.AUTH_SECRET ?? process.env.NEXTAUTH_SECRET;
+const ROLE_REFRESH_INTERVAL_MS = 5 * 60 * 1000;
 
-async function syncPlatformConnection({
+/**
+ * Runs after every platform sign-in. Auth.js has already linked the login to
+ * the user; this decides what the login means for their creator profile.
+ * Never throws: a failure here must not break signing in.
+ */
+async function handlePlatformLogin({
   user,
   account,
   profile,
@@ -35,29 +45,28 @@ async function syncPlatformConnection({
   if (!account || (account.type !== "oauth" && account.type !== "oidc")) {
     return;
   }
+  if (!user.id) return;
 
-  if (!user.id) {
-    return;
-  }
+  const login = {
+    provider: account.provider,
+    providerAccountId: account.providerAccountId,
+    accessToken: account.access_token ?? null,
+    refreshToken: account.refresh_token ?? null,
+    expiresAt: account.expires_at ?? null,
+    scope: account.scope ?? null,
+    profile,
+  };
 
   try {
-    await connectPlatform({
-      userId: user.id,
-      provider: account.provider,
-      providerAccountId: account.providerAccountId,
-      accessToken: account.access_token ?? null,
-      refreshToken: account.refresh_token ?? null,
-      expiresAt: account.expires_at ?? null,
-      scope: account.scope ?? null,
-      profile,
-    });
+    await refreshStoredLogin(login);
   } catch (error) {
-    console.error("Failed to sync platform account after OAuth sign-in", {
+    console.error("[auth] stored login not refreshed", {
       provider: account.provider,
-      userId: user.id,
       error,
     });
   }
+  // connectPlatform records its own outcome and never throws.
+  await connectPlatform({ ...login, userId: user.id });
 }
 
 export const { handlers, auth, signIn, signOut } = NextAuth({
@@ -170,6 +179,7 @@ export const { handlers, auth, signIn, signOut } = NextAuth({
             role: true,
             suspended: true,
             hasCompletedOnboarding: true,
+            emailVerified: true,
             passwordHash: true,
           },
         });
@@ -196,6 +206,7 @@ export const { handlers, auth, signIn, signOut } = NextAuth({
           role: user.role,
           suspended: user.suspended,
           hasCompletedOnboarding: user.hasCompletedOnboarding,
+          emailVerified: user.emailVerified,
         };
       },
     }),
@@ -259,41 +270,41 @@ export const { handlers, auth, signIn, signOut } = NextAuth({
         token.hasCompletedOnboarding =
           (user as { hasCompletedOnboarding?: boolean })
             .hasCompletedOnboarding ?? false;
+        token.emailVerified = Boolean(
+          (user as { emailVerified?: Date | null }).emailVerified,
+        );
         token.roleRefreshedAt = Date.now();
       }
+      if (!token.id) return token;
 
-      // Fast-path: when onboarding is not yet completed, check DB every request
-      // so the redirect stops immediately after onboarding completes
-      if (token.hasCompletedOnboarding === false && token.id) {
-        const dbUser = await prisma.user.findUnique({
-          where: { id: token.id as string },
-          select: { role: true, suspended: true, hasCompletedOnboarding: true },
-        });
-        if (dbUser) {
-          token.role = dbUser.role;
-          token.suspended = dbUser.suspended;
-          token.hasCompletedOnboarding = dbUser.hasCompletedOnboarding;
-          token.roleRefreshedAt = Date.now();
-        }
-        return token;
-      }
-
-      const ROLE_REFRESH_INTERVAL = 5 * 60 * 1000;
-      if (
+      // While the account is still being set up (email not confirmed,
+      // onboarding not finished) read the database on every request, so the
+      // gate opens the moment the step is done. Otherwise every 5 minutes.
+      const settingUp =
+        token.hasCompletedOnboarding === false || token.emailVerified !== true;
+      const stale =
         Date.now() - ((token.roleRefreshedAt as number) ?? 0) >
-          ROLE_REFRESH_INTERVAL &&
-        token.id
-      ) {
+        ROLE_REFRESH_INTERVAL_MS;
+
+      if (settingUp || stale) {
         const dbUser = await prisma.user.findUnique({
           where: { id: token.id as string },
-          select: { role: true, suspended: true, hasCompletedOnboarding: true },
+          select: {
+            role: true,
+            suspended: true,
+            hasCompletedOnboarding: true,
+            emailVerified: true,
+          },
         });
-        if (dbUser) {
-          token.role = dbUser.role;
-          token.suspended = dbUser.suspended;
-          token.hasCompletedOnboarding = dbUser.hasCompletedOnboarding;
-          token.roleRefreshedAt = Date.now();
-        }
+        // The account is gone (deleted, or an unconfirmed sign-up that gave
+        // way to the address's real owner): end the session.
+        if (!dbUser) return null;
+
+        token.role = dbUser.role;
+        token.suspended = dbUser.suspended;
+        token.hasCompletedOnboarding = dbUser.hasCompletedOnboarding;
+        token.emailVerified = dbUser.emailVerified !== null;
+        token.roleRefreshedAt = Date.now();
       }
       return token;
     },
@@ -305,17 +316,30 @@ export const { handlers, auth, signIn, signOut } = NextAuth({
           (token.suspended as boolean) ?? false;
         session.user.hasCompletedOnboarding =
           (token.hasCompletedOnboarding as boolean) ?? false;
+        session.user.emailConfirmed = token.emailVerified === true;
       }
       return session;
     },
     signIn: async ({ user, account, profile }) => {
-      // Credentials sign-in: authorize() already validated the user.
-      // Onboarding redirect is handled by middleware — just allow the sign-in.
-      if (!account) {
-        return true;
+      // Before a platform sign-up, clear an unconfirmed email sign-up that
+      // holds the same address; otherwise Auth.js refuses the platform login.
+      // Not when the platform itself says the address is unverified.
+      const providerVouchesForEmail = profile?.email_verified !== false;
+      if (
+        account &&
+        (account.type === "oauth" || account.type === "oidc") &&
+        providerVouchesForEmail
+      ) {
+        try {
+          await releaseUnconfirmedEmail({
+            provider: account.provider,
+            providerAccountId: account.providerAccountId,
+            email: user.email,
+          });
+        } catch (error) {
+          console.error("[auth] unconfirmed account not released", { error });
+        }
       }
-
-      // Middleware handles /onboarding redirect for incomplete onboarding.
       return true;
     },
     redirect: async ({ url, baseUrl }) => {
@@ -337,8 +361,18 @@ export const { handlers, auth, signIn, signOut } = NextAuth({
     signIn: "/login",
   },
   events: {
+    // Only platform sign-ups reach this event (email sign-ups are created by
+    // the register route). The platform vouches for the person, so there is
+    // no email to confirm.
+    createUser: async ({ user }) => {
+      if (!user.id) return;
+      await prisma.user.update({
+        where: { id: user.id },
+        data: { emailVerified: new Date() },
+      });
+    },
     signIn: async ({ user, account, profile }) => {
-      await syncPlatformConnection({
+      await handlePlatformLogin({
         user,
         account,
         ...(profile ? { profile } : {}),

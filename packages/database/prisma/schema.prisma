@@ -108,6 +108,10 @@ model User {
   managedCreators      TalentManagerAccess[] @relation("ManagerToCreator")
   claimRequests        ClaimRequest[]
   auditLogs            AuditLog[]
+
+  emailVerificationTokens EmailVerificationToken[]
+  platformConnectEvents   PlatformConnectEvent[]
+  ownershipChallenges     OwnershipConflict[]      @relation("ConflictChallenger")
 }
 
 // ============================================================
@@ -186,6 +190,21 @@ model PasswordResetToken {
   @@index([expiresAt])
 }
 
+/// One-time link that confirms the email of an email + password sign-up.
+/// Only the SHA-256 of the token is stored, like PasswordResetToken.
+model EmailVerificationToken {
+  id         String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  userId     String    @db.Uuid
+  user       User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  tokenHash  String    @unique
+  expiresAt  DateTime
+  consumedAt DateTime?
+  createdAt  DateTime  @default(now())
+
+  @@index([userId])
+  @@index([expiresAt])
+}
+
 // ============================================================
 // CREATOR PROFILES
 // ============================================================
@@ -252,6 +271,7 @@ model CreatorProfile {
   metricSnapshots      MetricSnapshot[]
   analytics            CreatorAnalytics[]
   claimRequests        ClaimRequest[]
+  ownershipConflicts   OwnershipConflict[]
   talentAccess         TalentManagerAccess[]
   brandPartnerships    BrandPartnership[]
   growthRollups        CreatorGrowthRollup[]
@@ -416,6 +436,12 @@ model PlatformAccount {
 
   platform            Platform
   platformUserId      String
+  /// The id the platform's own login returns for this channel, when it is not
+  /// platformUserId. Kick is the case: the catalog keys Kick channels on
+  /// Stream Hatchet's id (the daily import joins on it, so it must not be
+  /// rewritten), while Kick's login returns Kick's user id. Set the first
+  /// time the owner connects; later logins match on it.
+  loginUserId         String?
   platformUsername    String
   platformDisplayName String?
   platformUrl         String?
@@ -481,6 +507,7 @@ model PlatformAccount {
   @@unique([creatorProfileId, platform])
   @@index([platform])
   @@index([platformUsername])
+  @@index([platform, loginUserId])
 }
 
 // ============================================================
@@ -520,13 +547,18 @@ model ClaimRequest {
   status   ClaimStatus @default(pending)
   platform Platform
 
+  // Legacy: bio-code claims were removed 2026-12. Columns kept so the
+  // migration stays additive; nothing reads or writes them.
   challengeCode      String?   @unique
   challengeExpiresAt DateTime?
 
-  evidenceUrls String[]  @default([])
-  reviewNotes  String?
-  reviewedBy   String?   @db.Uuid
-  reviewedAt   DateTime?
+  evidenceUrls  String[]  @default([])
+  /// What the claimant wrote for the reviewer.
+  claimantNotes String?
+  /// What the reviewing admin wrote.
+  reviewNotes   String?
+  reviewedBy    String?   @db.Uuid
+  reviewedAt    DateTime?
 
   createdAt  DateTime  @default(now())
   updatedAt  DateTime  @updatedAt
@@ -535,6 +567,58 @@ model ClaimRequest {
   @@index([creatorProfileId])
   @@index([userId])
   @@index([status])
+}
+
+/// A verified channel owner met a profile that another account already owns.
+/// Opened when someone signs in with the Twitch, Kick or YouTube channel on
+/// an owned profile; an admin transfers the profile or keeps the owner.
+model OwnershipConflict {
+  id               String         @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  creatorProfileId String         @db.Uuid
+  creatorProfile   CreatorProfile @relation(fields: [creatorProfileId], references: [id], onDelete: Cascade)
+  challengerUserId String         @db.Uuid
+  challenger       User           @relation("ConflictChallenger", fields: [challengerUserId], references: [id], onDelete: Cascade)
+  /// Owner when the conflict was opened. Plain id: the owner may delete
+  /// their account while the conflict is open.
+  ownerUserId      String         @db.Uuid
+  /// Platform whose login proved the challenger controls the channel.
+  platform         Platform
+
+  status          ConflictStatus @default(open)
+  resolutionNotes String?
+  resolvedBy      String?        @db.Uuid
+  resolvedAt      DateTime?
+  createdAt       DateTime       @default(now())
+
+  // Raw index Prisma cannot declare (partial) — do not let a generated
+  // migration drop it. Created in 20261202000000_claiming_ownership:
+  //   OwnershipConflict_open_unique
+  //     UNIQUE (creatorProfileId, challengerUserId) WHERE status = 'open'
+  @@index([status, createdAt])
+  @@index([creatorProfileId])
+  @@index([challengerUserId])
+}
+
+enum ConflictStatus {
+  open
+  transferred
+  kept
+}
+
+/// Outcome of each platform connect, so the page the user returns to after
+/// the platform's login can say what happened. Auth.js runs the connect in a
+/// sign-in event, which cannot pass a result back through the redirect.
+model PlatformConnectEvent {
+  id               String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  userId           String   @db.Uuid
+  user             User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  platform         Platform
+  /// A ConnectOutcome from server/services/platform-connection.ts.
+  outcome          String
+  creatorProfileId String?  @db.Uuid
+  createdAt        DateTime @default(now())
+
+  @@index([userId, createdAt])
 }
 
 // ============================================================

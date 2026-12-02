@@ -138,13 +138,6 @@ jobs:
       # viewership ones end on the day sh-live-metrics.yml last imported, which
       # rebuilds them again once it has the new day. Replaces the day's rows
       # in one transaction, so a failed run leaves the last rankings up.
-      # "Last streamed", active flag and main game on every unclaimed profile,
-      # from the rollups just rebuilt. Until 2026-12 only the Sunday catalog job
-      # did this, so by Saturday 124,000 creators who had streamed that week
-      # showed a "last streamed" days behind.
-      - name: Last streamed and main game
-        run: npx tsx workers/enrich-sh-profiles.ts --activity --write
-
       - name: Build rankings
         run: npx tsx workers/build-rankings.ts --write
 
@@ -163,6 +156,17 @@ jobs:
         run: |
           npx tsx workers/streamhatchet-profile-game.ts \
             --days "$DAYS" --profile "" --write
+
+      # "Last streamed", active flag and main game on every unclaimed profile,
+      # from the rollups rebuilt above. Until 2026-12 only the Sunday catalog job
+      # did this, so by Saturday 124,000 creators who had streamed that week
+      # showed a "last streamed" days behind. After everything else and
+      # whatever happened before it: on 2026-12-02 it ran right after the
+      # rollup rebuild, timed out (20 min; 3 min on a quiet database) and took
+      # the rankings and the profile files down with it.
+      - name: Last streamed and main game
+        if: ${{ !cancelled() }}
+        run: npx tsx workers/enrich-sh-profiles.ts --activity --write
 
       - name: Health check
         if: ${{ always() }}

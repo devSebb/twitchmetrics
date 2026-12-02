@@ -3,6 +3,11 @@ import { NextResponse } from "next/server";
 import { z } from "zod";
 import { prisma } from "@twitchmetrics/database";
 import { rateLimitOrResponse } from "@/app/api/_lib/rateLimit";
+import {
+  appOrigin,
+  replaceableUnconfirmedAccountId,
+  sendEmailVerification,
+} from "@/server/services/email-verification";
 
 const registerSchema = z.object({
   name: z.string().trim().min(1).max(50),
@@ -35,26 +40,46 @@ export async function POST(request: Request) {
     where: { email: parsed.data.email },
     select: { id: true },
   });
+  // An unconfirmed, empty account does not hold the address: whoever signs
+  // up next takes it over, and only the confirmation email decides.
+  const replaceableId = existingUser
+    ? await replaceableUnconfirmedAccountId(parsed.data.email)
+    : null;
 
-  if (existingUser) {
+  if (existingUser && !replaceableId) {
     return NextResponse.json(
       { error: "An account with this email already exists" },
       { status: 409 },
     );
   }
 
+  // Take-over means a brand new account. Reusing the old row would let a
+  // session opened by whoever registered first follow the address to its
+  // real owner.
   const passwordHash = await hash(parsed.data.password, 12);
-
-  await prisma.user.create({
-    data: {
-      name: parsed.data.name,
-      email: parsed.data.email,
-      passwordHash,
-      role: parsed.data.role,
-      roleSelectedAt: new Date(),
-    },
-    select: { id: true },
+  const user = await prisma.$transaction(async (tx) => {
+    if (replaceableId) await tx.user.delete({ where: { id: replaceableId } });
+    return tx.user.create({
+      data: {
+        name: parsed.data.name,
+        email: parsed.data.email,
+        passwordHash,
+        role: parsed.data.role,
+        roleSelectedAt: new Date(),
+      },
+      select: { id: true },
+    });
   });
+
+  try {
+    await sendEmailVerification({
+      userId: user.id,
+      origin: appOrigin(request),
+    });
+  } catch (error) {
+    // The account exists; the "check your inbox" page can send it again.
+    console.error("[auth] confirmation email not sent at sign-up", { error });
+  }
 
   return NextResponse.json({ success: true });
 }

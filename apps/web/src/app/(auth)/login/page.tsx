@@ -17,7 +17,8 @@ type LoginPageProps = {
 };
 
 function getSafeReturnTo(value?: string): string {
-  if (!value || !value.startsWith("/")) {
+  // Same-site paths only: "//host" would leave the site.
+  if (!value || !value.startsWith("/") || value.startsWith("//")) {
     return "/dashboard/home";
   }
   return value;
@@ -28,7 +29,7 @@ function getAuthErrorMessage(error?: string): string | null {
 
   switch (error) {
     case "OAuthAccountNotLinked":
-      return "This email is already linked to another sign-in method.";
+      return "An account with this email already exists. Log in with your email and password, then connect this platform from Connections.";
     case "AccessDenied":
       return "Access was denied by the provider.";
     default:

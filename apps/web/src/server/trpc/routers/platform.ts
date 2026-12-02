@@ -10,6 +10,7 @@ import {
   refreshAccessTokenForPlatform,
   revokeTikTokToken,
 } from "@/server/services/token-refresh";
+import { TRPCError } from "@trpc/server";
 import { protectedProcedure } from "../middleware";
 import { router } from "../root";
 
@@ -22,7 +23,22 @@ const PLATFORM_PROVIDER_MAP: Partial<Record<Platform, OAuthProviderId[]>> = {
   kick: ["kick"],
 };
 
+/** How long a connect result stays worth showing after the redirect back. */
+const RECENT_CONNECT_MS = 10 * 60 * 1000;
+
 export const platformRouter = router({
+  /** What the user's most recent platform connect ended with. */
+  lastConnectResult: protectedProcedure.query(async ({ ctx }) => {
+    return ctx.prisma.platformConnectEvent.findFirst({
+      where: {
+        userId: ctx.user.id,
+        createdAt: { gte: new Date(Date.now() - RECENT_CONNECT_MS) },
+      },
+      orderBy: { createdAt: "desc" },
+      select: { id: true, platform: true, outcome: true },
+    });
+  }),
+
   listConnections: protectedProcedure.query(async ({ ctx }) => {
     const creatorProfile = await ctx.prisma.creatorProfile.findUnique({
       where: { userId: ctx.user.id },
@@ -81,6 +97,31 @@ export const platformRouter = router({
         return { success: true };
       }
 
+      // Disconnecting also removes that platform as a way to log in. Refuse
+      // when it is the only one, or the account could never be opened again.
+      const providers = PLATFORM_PROVIDER_MAP[input.platform] ?? [];
+      const [user, otherLogins] = await Promise.all([
+        ctx.prisma.user.findUnique({
+          where: { id: ctx.user.id },
+          select: { passwordHash: true },
+        }),
+        ctx.prisma.account.count({
+          where: { userId: ctx.user.id, provider: { notIn: providers } },
+        }),
+      ]);
+      const usesThisLogin =
+        providers.length > 0 &&
+        (await ctx.prisma.account.count({
+          where: { userId: ctx.user.id, provider: { in: providers } },
+        })) > 0;
+      if (usesThisLogin && !user?.passwordHash && otherLogins === 0) {
+        throw new TRPCError({
+          code: "BAD_REQUEST",
+          message:
+            'This is the only way you log in. Set a password first (use "Forgot password?" on the login page), then disconnect.',
+        });
+      }
+
       if (input.platform === Platform.tiktok) {
         const accounts = await ctx.prisma.platformAccount.findMany({
           where: {
@@ -121,7 +162,6 @@ export const platformRouter = router({
         },
       });
 
-      const providers = PLATFORM_PROVIDER_MAP[input.platform] ?? [];
       if (providers.length > 0) {
         await ctx.prisma.account.deleteMany({
           where: {

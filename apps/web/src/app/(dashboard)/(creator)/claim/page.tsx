@@ -10,7 +10,7 @@ export const metadata: Metadata = {
 type ClaimPageProps = {
   searchParams: Promise<{
     profile?: string;
-    resume?: string;
+    returned?: string;
     rosterInvite?: string;
   }>;
 };
@@ -20,7 +20,7 @@ export default async function ClaimProfilePage({
 }: ClaimPageProps) {
   const params = await searchParams;
   const profileId = params.profile;
-  const resumeOAuth = params.resume === "oauth";
+  const returnedFromPlatform = params.returned === "1";
   const rosterInvite = params.rosterInvite;
 
   if (!profileId) {
@@ -31,7 +31,7 @@ export default async function ClaimProfilePage({
             Claim Your Profile
           </h1>
           <p className="mt-2 text-sm text-n-slate">
-            Search for your creator profile, verify ownership, and unlock
+            Search for your creator profile, confirm it&apos;s yours, and unlock
             analytics and creator tools.
           </p>
         </div>
@@ -81,7 +81,7 @@ export default async function ClaimProfilePage({
           primaryPlatform: profile.primaryPlatform,
           totalFollowers: profile.totalFollowers.toString(),
         }}
-        autoResumeOAuth={resumeOAuth}
+        returnedFromPlatform={returnedFromPlatform}
         {...(rosterInvite !== undefined ? { rosterInvite } : {})}
       />
     </div>

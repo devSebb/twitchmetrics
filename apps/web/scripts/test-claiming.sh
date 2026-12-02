@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# Runs the profile-claiming scenario tests against a throwaway local Postgres.
+# Needs a Postgres server on localhost (createdb/dropdb on the PATH).
+# Never point this at a real database: the tests also refuse a non-local URL.
+set -euo pipefail
+
+DB_NAME="noticed_claiming_test_$$"
+DB_URL="postgresql://${PGUSER:-$USER}@localhost:${PGPORT:-5432}/${DB_NAME}"
+cd "$(dirname "$0")/.."
+
+createdb -h localhost "$DB_NAME"
+trap 'dropdb -h localhost --if-exists "$DB_NAME"' EXIT
+
+DATABASE_URL="$DB_URL" DIRECT_URL="$DB_URL" \
+  pnpm --filter @twitchmetrics/database exec prisma migrate deploy >/dev/null
+
+# Rate limiting and email are not under test: leave their backends unset.
+env -u UPSTASH_REDIS_REST_URL -u UPSTASH_REDIS_REST_TOKEN \
+  CLAIMING_TEST=1 DATABASE_URL="$DB_URL" DIRECT_URL="$DB_URL" \
+  pnpm exec vitest run src/server/services/claiming.integration.test.ts "$@"

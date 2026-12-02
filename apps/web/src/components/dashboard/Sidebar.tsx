@@ -76,10 +76,9 @@ export function Sidebar({ user, creatorProfile }: SidebarProps) {
   const [collapsed, setCollapsed] = useState(false);
   const [mobileOpen, setMobileOpen] = useState(false);
 
-  const pendingClaimsQuery = trpc.claim.listPending.useQuery(
-    { page: 1, limit: 1 },
-    { enabled: user.role === "admin" },
-  );
+  const pendingClaimsQuery = trpc.claim.pendingCounts.useQuery(undefined, {
+    enabled: user.role === "admin",
+  });
 
   const items = useMemo(
     () => getNavItems(user.role, creatorProfile),

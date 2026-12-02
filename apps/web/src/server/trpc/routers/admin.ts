@@ -4,6 +4,11 @@ import { TRPCError } from "@trpc/server";
 import { adminProcedure } from "../middleware";
 import { router } from "../root";
 import { logAudit } from "@/server/services/audit";
+import {
+  detachProfileFromUser,
+  ensureStarterProfile,
+  isStarterProfile,
+} from "@/server/services/ownership";
 import { TIER_SNAPSHOT_JOB_TYPE } from "@/server/services/ingestion/job-types";
 import {
   CREATOR_SNAPSHOT_INTERVAL_MS,
@@ -353,10 +358,42 @@ export const adminRouter = router({
         });
       }
 
-      const updated = await ctx.prisma.user.update({
-        where: { id: input.userId },
-        data: { role: input.role },
-        select: { id: true, email: true, name: true, role: true },
+      const updated = await ctx.prisma.$transaction(async (tx) => {
+        if (input.role === "talent_manager") {
+          // Manager accounts never own a creator profile. An empty starter
+          // profile goes with the role change; a real one must be released
+          // or transferred first, deliberately.
+          const profile = await tx.creatorProfile.findUnique({
+            where: { userId: input.userId },
+            select: {
+              catalogSource: true,
+              platformAccounts: {
+                select: { platform: true, discoverySource: true },
+              },
+            },
+          });
+          if (profile && !isStarterProfile(profile)) {
+            throw new TRPCError({
+              code: "BAD_REQUEST",
+              message:
+                "This user manages a creator profile. Release or transfer it before making them a talent manager.",
+            });
+          }
+          await detachProfileFromUser(tx, input.userId);
+        }
+
+        const user = await tx.user.update({
+          where: { id: input.userId },
+          data: { role: input.role },
+          select: { id: true, email: true, name: true, role: true },
+        });
+        if (input.role !== "talent_manager") {
+          await ensureStarterProfile(tx, {
+            userId: user.id,
+            displayName: user.name ?? "My Creator Profile",
+          });
+        }
+        return user;
       });
 
       logAudit({

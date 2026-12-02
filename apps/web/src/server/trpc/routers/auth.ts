@@ -13,6 +13,11 @@ import {
   presignAvatarUpload,
   removeAvatar,
 } from "@/server/services/avatar";
+import {
+  detachProfileFromUser,
+  ensureStarterProfile,
+} from "@/server/services/ownership";
+import { connectStoredLogins } from "@/server/services/platform-connection";
 import { isStorageConfigured } from "@/server/services/storage/r2";
 import { protectedProcedure } from "../middleware";
 import { router } from "../root";
@@ -94,35 +99,10 @@ export const authRouter = router({
       action: "auth.deleteAccount",
     });
 
-    const profile = await ctx.prisma.creatorProfile.findUnique({
-      where: { userId: ctx.user.id },
-      select: { id: true },
-    });
-
     await ctx.prisma.$transaction(async (tx) => {
-      if (profile) {
-        await tx.creatorProfile.update({
-          where: { id: profile.id },
-          data: {
-            userId: null,
-            state: "unclaimed",
-            claimedAt: null,
-          },
-        });
-        await tx.platformAccount.updateMany({
-          where: { creatorProfileId: profile.id },
-          data: {
-            accessToken: null,
-            refreshToken: null,
-            tokenExpiresAt: null,
-            oauthScopes: [],
-            isOAuthConnected: false,
-            lastOAuthRefresh: null,
-          },
-        });
-      }
-
       await tx.claimRequest.deleteMany({ where: { userId: ctx.user.id } });
+      // A tracked profile outlives the account: it is released, not deleted.
+      await detachProfileFromUser(tx, ctx.user.id);
       await tx.account.deleteMany({ where: { userId: ctx.user.id } });
       await tx.session.deleteMany({ where: { userId: ctx.user.id } });
       await tx.user.delete({ where: { id: ctx.user.id } });
@@ -172,9 +152,25 @@ export const authRouter = router({
       }),
     )
     .mutation(async ({ ctx, input }) => {
-      const result = await ctx.prisma.$transaction(async (tx) => {
-        const updatedUser = await tx.user.update({
-          where: { id: ctx.user.id },
+      const userId = ctx.user.id;
+
+      const user = await ctx.prisma.$transaction(async (tx) => {
+        const current = await tx.user.findUnique({
+          where: { id: userId },
+          select: { hasCompletedOnboarding: true },
+        });
+        if (!current) throw new TRPCError({ code: "NOT_FOUND" });
+        // The role is chosen once. Without this, calling the endpoint again
+        // would be a way to switch role after the fact.
+        if (current.hasCompletedOnboarding) {
+          throw new TRPCError({
+            code: "BAD_REQUEST",
+            message: "Your account is already set up.",
+          });
+        }
+
+        const updated = await tx.user.update({
+          where: { id: userId },
           data: {
             name: input.name,
             role: input.role,
@@ -184,63 +180,46 @@ export const authRouter = router({
           select: { id: true, name: true, role: true },
         });
 
-        const existingProfile = await tx.creatorProfile.findUnique({
-          where: { userId: ctx.user.id },
-          select: { id: true },
-        });
-
         if (input.role === "creator") {
-          if (existingProfile) {
-            await tx.creatorProfile.update({
-              where: { id: existingProfile.id },
-              data: {
-                state: "claimed",
-                displayName: input.name,
-                claimedAt: new Date(),
-              },
-            });
-          } else {
-            await tx.creatorProfile.create({
-              data: {
-                userId: ctx.user.id,
-                slug: `user-${ctx.user.id}`,
-                displayName: input.name,
-                primaryPlatform: "twitch",
-                state: "claimed",
-                claimedAt: new Date(),
-                catalogSource: "user_claim",
-                listed: false,
-              },
-            });
-          }
+          await ensureStarterProfile(tx, { userId, displayName: input.name });
         } else {
-          if (existingProfile) {
-            // Clean up auto-created profile from OAuth signIn (e.g. talent managers)
-            await tx.platformAccount.deleteMany({
-              where: { creatorProfileId: existingProfile.id },
-            });
-            await tx.creatorProfile.delete({
-              where: { id: existingProfile.id },
-            });
-          }
-          // Seed an empty TM profile so the settings page has a row to edit.
+          // Manager accounts never own a creator profile.
+          await detachProfileFromUser(tx, userId);
           await tx.talentManagerProfile.upsert({
-            where: { userId: ctx.user.id },
-            create: { userId: ctx.user.id },
+            where: { userId },
+            create: { userId },
             update: {},
           });
         }
-
-        return updatedUser;
+        return updated;
       });
 
       logAudit({
-        userId: ctx.user.id,
+        userId,
         action: "auth.completeOnboarding",
         metadata: { role: input.role },
       });
 
-      return result;
+      // Nothing is claimed while the role is unknown. Now that it is, the
+      // platform logins made during sign-up decide the creator's profile.
+      const connections =
+        input.role === "creator" ? await connectStoredLogins(userId) : [];
+      const profile =
+        input.role === "creator"
+          ? await ctx.prisma.creatorProfile.findUnique({
+              where: { userId },
+              select: { displayName: true, slug: true },
+            })
+          : null;
+
+      return {
+        ...user,
+        profile,
+        connections: connections.map(({ platform, outcome }) => ({
+          platform,
+          outcome,
+        })),
+      };
     }),
 
   /**

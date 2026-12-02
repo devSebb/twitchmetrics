@@ -15,6 +15,7 @@ export async function createContext() {
           role: session.user.role,
           suspended:
             (session.user as { suspended?: boolean }).suspended ?? false,
+          emailConfirmed: session.user.emailConfirmed,
         }
       : null,
   };

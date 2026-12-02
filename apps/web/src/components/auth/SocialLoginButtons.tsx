@@ -2,6 +2,7 @@
 
 import Image from "next/image";
 import { signIn } from "next-auth/react";
+import { rememberDestination } from "@/lib/pending-destination";
 import { cn } from "@/lib/utils";
 
 type SocialLoginButtonsProps = {
@@ -66,7 +67,11 @@ export function SocialLoginButtons({
           <li key={item.provider}>
             <button
               type="button"
-              onClick={() => signIn(item.provider, { callbackUrl })}
+              onClick={() => {
+                // A new account goes through onboarding before it lands.
+                rememberDestination(callbackUrl);
+                void signIn(item.provider, { callbackUrl });
+              }}
               aria-label={`${heading} ${item.label}`}
               className={cn(
                 "flex flex-col items-center gap-2 rounded-xl px-1 pt-1 pb-0.5 transition-transform",

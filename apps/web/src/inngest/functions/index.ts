@@ -16,8 +16,6 @@ import { streamHatchetS3DailySessions } from "./snapshots/streamhatchet-s3-daily
 import { streamHatchetCreatorRollups } from "./snapshots/streamhatchet-creator-rollups";
 import { demoteInactiveCreators } from "./snapshots/demote-inactive";
 import { onConnectSnapshot } from "./snapshots/on-connect-snapshot";
-import { processClaim } from "./claims/process-claim";
-import { verifyChallenge } from "./claims/verify-challenge";
 import { refreshTokens } from "./tokens/refresh-tokens";
 import { enrichClaimedProfiles } from "./enrichment/enrich-claimed-profiles";
 import { enrichOnClaim } from "./enrichment/enrich-on-claim";
@@ -36,8 +34,6 @@ import { githubJobsWatchdog } from "./maintenance/github-jobs-watchdog";
  */
 export const functions = [
   // App events: someone is waiting on these.
-  processClaim,
-  verifyChallenge,
   enrichOnClaim,
   onConnectSnapshot,
   // Crons that stay here: token refresh needs every OAuth client secret,

@@ -4,3 +4,4 @@ export { RegisterForm } from "./RegisterForm";
 export { RegisterFlow } from "./RegisterFlow";
 export { ForgotPasswordForm } from "./ForgotPasswordForm";
 export { ResetPasswordForm } from "./ResetPasswordForm";
+export { VerifyEmailPanel } from "./VerifyEmailPanel";

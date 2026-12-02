@@ -81,8 +81,13 @@ export function KickProvider(options: {
 
         const json = (await response.json()) as KickUserInfoResponse;
         const entry = json.data?.[0];
+        // Without an id every failed lookup would resolve to the same
+        // account id and sign different people in as one user.
+        if (!entry?.user_id) {
+          throw new Error("Kick did not return a user id for this login.");
+        }
         return {
-          user_id: entry?.user_id ? String(entry.user_id) : "",
+          user_id: String(entry.user_id),
           name: entry?.name,
           email: entry?.email,
           profile_picture: entry?.profile_picture,

@@ -12,13 +12,17 @@ const mocks = vi.hoisted(() => ({
 }));
 vi.mock("@/lib/trpc", () => ({
   trpc: {
-    useUtils: () => ({ admin: { getClaimQueue: { invalidate: vi.fn() } } }),
+    useUtils: () => ({
+      admin: { getClaimQueue: { invalidate: vi.fn() } },
+      claim: { pendingCounts: { invalidate: vi.fn() } },
+    }),
     admin: {
       getSystemHealth: { useQuery: mocks.query },
       getAuditLog: { useQuery: mocks.query },
       getClaimQueue: { useQuery: mocks.query },
     },
     claim: {
+      pendingCounts: { useQuery: () => ({ data: { conflicts: 0 } }) },
       approve: {
         useMutation: () => ({ mutate: mocks.mutate, isPending: false }),
       },
