@@ -13,7 +13,7 @@ export async function GET(
   if (segment) {
     const slug = await resolveLegacyGame(db, decodeURIComponent(segment));
     if (slug) {
-      return legacyRedirect(request.url, `/game/${slug}`);
+      return legacyRedirect(request, `/game/${slug}`);
     }
   }
 

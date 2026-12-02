@@ -8,74 +8,11 @@ const nextConfig: NextConfig = {
     "@twitchmetrics/database",
     "@twitchmetrics/ui",
   ],
-  async redirects() {
-    return [
-      {
-        source: "/games",
-        destination: "/browse",
-        permanent: true,
-      },
-      // ---- Legacy twitchmetrics.net (Rails) URLs, static mappings.
-      // DB-backed legacy routes (/c, /g, /channels) live in app/(legacy)/.
-      {
-        source: "/games/:list",
-        destination: "/browse",
-        permanent: true,
-      },
-      // The old Kick lists, each to its ranking; any other list name falls
-      // through to the Kick channel directory.
-      {
-        source: "/kick_channels/viewership",
-        destination: "/rankings/kick/most-watched",
-        permanent: true,
-      },
-      {
-        source: "/kick_channels/peak",
-        destination: "/rankings/kick/peak-viewers",
-        permanent: true,
-      },
-      {
-        source: "/kick_channels/popularity",
-        destination: "/rankings/kick/most-followed",
-        permanent: true,
-      },
-      {
-        source: "/kick_channels/:list",
-        destination: "/creators?platform=kick",
-        permanent: true,
-      },
-      {
-        source: "/overviews/twitch",
-        destination: "/creators?platform=twitch",
-        permanent: true,
-      },
-      {
-        source: "/overviews/kick",
-        destination: "/creators?platform=kick",
-        permanent: true,
-      },
-      {
-        source: "/auth/signin",
-        destination: "/login",
-        permanent: true,
-      },
-      {
-        source: "/auth/sign_up",
-        destination: "/register",
-        permanent: true,
-      },
-      {
-        source: "/auth/password/:path*",
-        destination: "/forgot-password",
-        permanent: true,
-      },
-      {
-        source: "/faq",
-        destination: "/about",
-        permanent: true,
-      },
-    ];
-  },
+  // Old twitchmetrics.net URLs are answered in the middleware
+  // (lib/legacy-urls.ts), not here: redirects listed here run before the
+  // middleware and would add a second hop for a visitor on the old domain.
+  // For the same reason the middleware strips trailing slashes itself.
+  skipTrailingSlashRedirect: true,
   async headers() {
     return [
       {

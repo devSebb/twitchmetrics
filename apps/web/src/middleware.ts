@@ -1,8 +1,71 @@
 import NextAuth from "next-auth";
 import { type NextRequest, NextResponse } from "next/server";
 import { authConfig } from "@/lib/auth.config";
+import {
+  isDatabaseLegacyPath,
+  isLegacyHost,
+  LEGACY_REDIRECT_CACHE_CONTROL,
+  resolveStaticLegacy,
+  stripTrailingSlash,
+} from "@/lib/legacy-urls";
+import {
+  legacyGone,
+  legacyRedirectBase,
+  requestHost,
+} from "@/lib/legacy-responses";
 
 const { auth } = NextAuth(authConfig);
+
+/* ------------------------------------------------------------------ */
+/*  Old twitchmetrics.net URLs and the old domain                      */
+/* ------------------------------------------------------------------ */
+
+function movedPermanently(destination: URL): NextResponse {
+  return NextResponse.redirect(destination, {
+    status: 301,
+    headers: { "Cache-Control": LEGACY_REDIRECT_CACHE_CONTROL },
+  });
+}
+
+/**
+ * Runs first, before the password gate, so that every old URL is answered
+ * with a single redirect to its final page:
+ *
+ *  - an old path that needs no database (lib/legacy-urls.ts): 301 or 410;
+ *  - on an old domain, /c/, /g/ and /channels/ go on to their route
+ *    handlers, which look the page up and redirect to the real site;
+ *  - on an old domain, anything else: the same path on the real site.
+ *
+ * Returns null when the request is an ordinary one for this site.
+ */
+function legacyResponse(request: NextRequest): NextResponse | null {
+  const { pathname, search, searchParams } = request.nextUrl;
+  const path = stripTrailingSlash(pathname);
+  const onOldDomain = isLegacyHost(requestHost(request));
+  const base = legacyRedirectBase(request);
+
+  const match = resolveStaticLegacy(path, searchParams);
+  if (match?.kind === "gone") return legacyGone(match.subject);
+  if (match) return movedPermanently(new URL(match.to, base));
+
+  if (onOldDomain) {
+    if (isDatabaseLegacyPath(path)) {
+      // A trailing slash is not part of the route; drop it without a hop.
+      return path === pathname
+        ? NextResponse.next()
+        : NextResponse.rewrite(new URL(`${path}${search}`, request.url));
+    }
+    return movedPermanently(new URL(`${path}${search}`, base));
+  }
+
+  // "/creators/" is "/creators". Next's own redirect for this is switched
+  // off (see next.config.ts) so that the cases above stay a single hop.
+  if (path !== pathname) {
+    return NextResponse.redirect(new URL(`${path}${search}`, request.url), 308);
+  }
+
+  return null;
+}
 
 /* ------------------------------------------------------------------ */
 /*  Site-wide password gate (Basic Auth)                               */
@@ -110,6 +173,10 @@ const sessionAuth = auth((request) => {
 /* ------------------------------------------------------------------ */
 
 export async function middleware(request: NextRequest) {
+  // 0. Old URLs and the old domain
+  const legacy = legacyResponse(request);
+  if (legacy) return legacy;
+
   // 1. Site-wide password gate
   const blocked = checkBasicAuth(request);
   if (blocked) return blocked;

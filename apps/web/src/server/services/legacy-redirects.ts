@@ -2,6 +2,7 @@ import type { PrismaClient } from "@twitchmetrics/database";
 import { legacyIngestLimiter } from "@/lib/redis";
 import { createLogger } from "@/lib/logger";
 import { cacheGet, cacheSet } from "@/server/services/cache";
+import { LEGACY_GAME_ID_SLUG } from "@/lib/legacy-urls";
 
 const log = createLogger("legacy-redirects");
 
@@ -15,9 +16,10 @@ const log = createLogger("legacy-redirects");
  *   /c/<...>/{streams,videos,clips,emotes}   sub-tabs
  *   /g/<twitchGameID>-<slug>         game page
  *   /channels/{viewership,follower,growth,peak,popularity}[?game=Name]
- *   /games/{viewership,peak,played,popularity}
- *   /kick_channels/{viewership,peak,popularity}
- *   /overviews/{twitch,kick}
+ *
+ * The shapes that need no database (/games, /kick_channels, /overviews, the
+ * sales pages, emotes…) are in lib/legacy-urls.ts and answered by the
+ * middleware.
  *
  * The numeric prefix maps to PlatformAccount.platformUserId (unique per
  * platform); the game ID maps to Game.twitchGameId (unique).
@@ -175,6 +177,16 @@ export async function resolveLegacyGame(
       select: { slug: true },
     });
     if (game) return game.slug;
+
+    // A retired id whose game lives on under a new one.
+    const successor = LEGACY_GAME_ID_SLUG[twitchGameId];
+    if (successor) {
+      const current = await db.game.findUnique({
+        where: { slug: successor },
+        select: { slug: true },
+      });
+      if (current) return current.slug;
+    }
   }
 
   // Old slugs use the same slugify scheme as ours, so a direct match is likely.
@@ -209,24 +221,3 @@ export async function resolveLegacyGameName(
   });
   return byName?.slug ?? null;
 }
-
-/**
- * Legacy /channels/<list> ranking pages → the matching Twitch ranking
- * (the old site was Twitch-only). "popularity" was its follower-based list.
- * The last three are older-era aliases kept as cheap insurance for
- * long-lived backlinks.
- */
-export const LEGACY_CHANNEL_LISTS: Record<string, string> = {
-  viewership: "/rankings/twitch/most-watched",
-  follower: "/rankings/twitch/most-followed",
-  growth: "/rankings/twitch/fastest-growing",
-  peak: "/rankings/twitch/peak-viewers",
-  popularity: "/rankings/twitch/most-followed",
-  most_watched: "/rankings/twitch/most-watched",
-  most_followed: "/rankings/twitch/most-followed",
-  fastest_growing: "/rankings/twitch/fastest-growing",
-};
-
-/** Standard cache policy for legacy 301s: CDN absorbs repeat crawler hits. */
-export const LEGACY_REDIRECT_CACHE_CONTROL =
-  "public, s-maxage=86400, stale-while-revalidate=604800";

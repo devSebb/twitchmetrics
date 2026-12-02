@@ -22,6 +22,10 @@ const DRY_RUN = args.includes("--dry-run");
 const GROWTH_THRESHOLD = 10;
 const BATCH_SIZE = 50;
 const FROM_ADDRESS = "hello@twitchmetrics.net";
+// Same rule as apps/web/src/lib/constants/seo.ts (workers cannot import it).
+const SITE_URL = (
+  process.env.NEXT_PUBLIC_SITE_URL || "https://getnoticed.gg"
+).replace(/\/+$/, "");
 
 const prisma = new PrismaClient();
 const resend = new Resend(process.env.RESEND_API_KEY);
@@ -115,7 +119,7 @@ async function main() {
         const absGrowth = Math.abs(totalGrowth).toLocaleString();
         const displayName =
           user.creatorProfile.displayName || user.name || "Creator";
-        const profileUrl = `https://twitchmetrics.net/creator/${user.creatorProfile.slug}`;
+        const profileUrl = `${SITE_URL}/creator/${user.creatorProfile.slug}`;
 
         const subject = `Your weekly digest: ${growthDirection} ${absGrowth} followers this week`;
 

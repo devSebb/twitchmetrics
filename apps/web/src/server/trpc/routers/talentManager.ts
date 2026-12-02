@@ -19,6 +19,7 @@ import type {
 } from "@/server/services/pdf/roster-report";
 import { resolveAvatar } from "@/lib/avatar";
 import { THEME } from "@/lib/constants/theme";
+import { SITE_URL } from "@/lib/constants/seo";
 import { LOOKUP_CREATOR_SQL } from "@/server/services/creator-visibility";
 
 const permissionsSchema = z
@@ -172,10 +173,7 @@ async function generatePdfExport(args: {
       });
   }
 
-  const baseUrl =
-    process.env.NEXT_PUBLIC_SITE_URL ??
-    process.env.NEXTAUTH_URL ??
-    "https://twitchmetrics.net";
+  const baseUrl = SITE_URL;
 
   // Live top-game aggregation per creator. The denormalized
   // CreatorProfile.primaryGameName is only as fresh as the last enrichment
@@ -652,10 +650,7 @@ export const talentManagerRouter = router({
         "trend_direction_primary",
       ];
 
-      const baseUrl =
-        process.env.NEXT_PUBLIC_SITE_URL ??
-        process.env.NEXTAUTH_URL ??
-        "https://twitchmetrics.net";
+      const baseUrl = SITE_URL;
 
       const data = rows.map((access) => {
         const isActive = access.status === "active";

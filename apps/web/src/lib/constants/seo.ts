@@ -1,6 +1,11 @@
-/** Base site URL — used for sitemap, canonical URLs, and OG meta */
-export const SITE_URL =
-  process.env.NEXT_PUBLIC_SITE_URL ?? "https://twitchmetrics.net";
+/**
+ * Base site URL — used for sitemap, canonical URLs, OG meta and the
+ * redirects from the old domain. An empty setting counts as unset, and a
+ * trailing slash is dropped, so `${SITE_URL}/path` is always a valid URL.
+ */
+export const SITE_URL = (
+  process.env.NEXT_PUBLIC_SITE_URL || "https://getnoticed.gg"
+).replace(/\/+$/, "");
 
 export const SITE_NAME = "Noticed";
 

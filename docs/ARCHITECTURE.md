@@ -167,6 +167,7 @@ Key variable groups:
 - **Encryption:** `ENCRYPTION_KEY` (64-char hex string)
 - **Inngest:** `INNGEST_EVENT_KEY`, `INNGEST_SIGNING_KEY`
 - **Storage:** `R2_*` variables for Cloudflare R2
+- **Site address:** `NEXT_PUBLIC_SITE_URL` (canonicals, sitemap, old-domain redirects), `LEGACY_HOSTS` (optional). See [SEO-DOMAIN-MIGRATION.md](./SEO-DOMAIN-MIGRATION.md).
 
 ## 9. Open Items
 

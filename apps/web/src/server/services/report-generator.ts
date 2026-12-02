@@ -5,6 +5,9 @@ import type {
   TemplateConfig,
 } from "@/lib/constants/report-templates";
 import { REPORT_METRIC_LABELS } from "@/lib/constants/metric-labels";
+import { SITE_URL } from "@/lib/constants/seo";
+
+const REPORT_FOOTER = `© Noticed · powered by Hatchet — ${new URL(SITE_URL).host}`;
 
 type GenerateArgs = {
   entityIds?: string[];
@@ -395,7 +398,7 @@ async function generateGamesReport(
       ),
     );
   }
-  lines.push(csvRow("", "© Noticed · powered by Hatchet — twitchmetrics.net"));
+  lines.push(csvRow("", REPORT_FOOTER));
 
   return lines.join("\n");
 }
@@ -622,7 +625,7 @@ async function generateChannelsReport(
       `Total followers across ${creators.length} channels: ${fmt(Number(totalFollowers))}`,
     ),
   );
-  lines.push(csvRow("", "© Noticed · powered by Hatchet — twitchmetrics.net"));
+  lines.push(csvRow("", REPORT_FOOTER));
 
   return lines.join("\n");
 }
