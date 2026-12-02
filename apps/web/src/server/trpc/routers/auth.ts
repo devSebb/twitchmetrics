@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { TRPCError } from "@trpc/server";
 import { compare, hash } from "bcryptjs";
+import { ROLE_UNAVAILABLE_MESSAGE, isSelectableRole } from "@/lib/features";
 import { logAudit } from "@/server/services/audit";
 import { avatarUploadLimiter } from "@/lib/redis";
 import {
@@ -21,6 +22,11 @@ import { connectStoredLogins } from "@/server/services/platform-connection";
 import { isStorageConfigured } from "@/server/services/storage/r2";
 import { protectedProcedure } from "../middleware";
 import { router } from "../root";
+
+/** A role a person may give their own account (see lib/features.ts). */
+const selectableRole = z
+  .enum(["creator", "talent_manager"])
+  .refine(isSelectableRole, { message: ROLE_UNAVAILABLE_MESSAGE });
 
 export const authRouter = router({
   me: protectedProcedure.query(async ({ ctx }) => {
@@ -112,7 +118,7 @@ export const authRouter = router({
   }),
 
   updateRole: protectedProcedure
-    .input(z.object({ role: z.enum(["creator", "talent_manager"]) }))
+    .input(z.object({ role: selectableRole }))
     .mutation(async ({ ctx, input }) => {
       const user = await ctx.prisma.user.findUnique({
         where: { id: ctx.user.id },
@@ -148,7 +154,7 @@ export const authRouter = router({
     .input(
       z.object({
         name: z.string().trim().min(1).max(50),
-        role: z.enum(["creator", "talent_manager"]),
+        role: selectableRole,
       }),
     )
     .mutation(async ({ ctx, input }) => {

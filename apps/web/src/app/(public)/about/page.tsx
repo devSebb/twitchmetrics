@@ -11,12 +11,14 @@ import {
   TWITTER_HANDLE,
   DEFAULT_OG_IMAGE,
 } from "@/lib/constants/seo";
+import { TALENT_MANAGERS_ENABLED } from "@/lib/features";
 
 const PAGE_PATH = "/about";
 const CANONICAL = `${SITE_URL}${PAGE_PATH}`;
 
-const PAGE_DESCRIPTION =
-  "Noticed brings creator profiles, shareable media kits and talent-manager workspaces together, with public metrics and connected insights across supported platforms. Powered by Hatchet.";
+const PAGE_DESCRIPTION = TALENT_MANAGERS_ENABLED
+  ? "Noticed brings creator profiles, shareable media kits and talent-manager workspaces together, with public metrics and connected insights across supported platforms. Powered by Hatchet."
+  : "Noticed brings creator profiles and shareable media kits together, with public metrics and connected insights across supported platforms. Powered by Hatchet.";
 
 export const metadata: Metadata = {
   title: "About Us",
@@ -90,9 +92,11 @@ const PILLARS = [
   },
   {
     title: "Dashboards & media kits",
-    body: "Claim your profile, connect supported accounts and share a focused media kit alongside your full analytics profile. Managers can review the roster and insights their creators approve.",
+    body: TALENT_MANAGERS_ENABLED
+      ? "Claim your profile, connect supported accounts and share a focused media kit alongside your full analytics profile. Managers can review the roster and insights their creators approve."
+      : "Claim your profile, connect supported accounts and share a focused media kit alongside your full analytics profile.",
   },
-] as const;
+];
 
 const AUDIENCES = [
   {
@@ -101,13 +105,17 @@ const AUDIENCES = [
     href: "/solutions/creators",
     cta: "Read more for creators",
   },
-  {
-    title: "Talent managers & agencies",
-    body: "Invite the creators you represent, follow accepted-roster performance and export the data available to you. Creator approval and permissions determine private access.",
-    href: "/solutions/talent-managers",
-    cta: "Read more for agencies",
-  },
-] as const;
+  ...(TALENT_MANAGERS_ENABLED
+    ? [
+        {
+          title: "Talent managers & agencies",
+          body: "Invite the creators you represent, follow accepted-roster performance and export the data available to you. Creator approval and permissions determine private access.",
+          href: "/solutions/talent-managers",
+          cta: "Read more for agencies",
+        },
+      ]
+    : []),
+];
 
 export default function AboutPage() {
   return (

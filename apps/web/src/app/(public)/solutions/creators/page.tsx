@@ -1,6 +1,7 @@
 import type { Metadata } from "next";
 import { SITE_URL, SITE_NAME, TWITTER_HANDLE } from "@/lib/constants/seo";
 import { SolutionPage } from "@/components/marketing/SolutionPage";
+import { TALENT_MANAGERS_ENABLED } from "@/lib/features";
 
 export const metadata: Metadata = {
   title: "For Creators",
@@ -47,7 +48,9 @@ const content = {
     },
     {
       title: "Connections you control",
-      body: "Manage your linked accounts and accept invitations from talent managers you work with. A roster invitation needs your approval before it grants access.",
+      body: TALENT_MANAGERS_ENABLED
+        ? "Manage your linked accounts and accept invitations from talent managers you work with. A roster invitation needs your approval before it grants access."
+        : "Connect the platform accounts you want on your profile and disconnect them whenever you like.",
     },
   ],
   steps: [

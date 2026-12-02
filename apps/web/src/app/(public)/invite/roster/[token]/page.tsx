@@ -1,17 +1,19 @@
 import type { Metadata } from "next";
 import Link from "next/link";
 import Image from "next/image";
+import { notFound } from "next/navigation";
 import { prisma, Prisma } from "@twitchmetrics/database";
 import { getSession } from "@/server/auth-cache";
 import { hashInviteToken } from "@/server/services/roster-invite";
 import { RosterInviteActions } from "@/components/invite/RosterInviteActions";
+import { TALENT_MANAGERS_ENABLED, talentManagerMetadata } from "@/lib/features";
 import { getSafeImageSrc } from "@/lib/safeImage";
 import { resolveAvatar } from "@/lib/avatar";
 
-export const metadata: Metadata = {
+export const metadata: Metadata = talentManagerMetadata({
   title: "Roster Invitation",
   robots: { index: false, follow: false },
-};
+});
 
 type PageProps = {
   params: Promise<{ token: string }>;
@@ -349,6 +351,7 @@ function renderPendingBody({
 }
 
 export default async function RosterInvitePage({ params }: PageProps) {
+  if (!TALENT_MANAGERS_ENABLED) notFound();
   const { token } = await params;
   const hash = hashInviteToken(token);
 

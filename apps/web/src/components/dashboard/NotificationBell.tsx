@@ -7,6 +7,7 @@ import { Bell } from "@phosphor-icons/react";
 import { trpc } from "@/lib/trpc";
 import { cn } from "@/lib/utils";
 import { getSafeImageSrc } from "@/lib/safeImage";
+import { TALENT_MANAGERS_ENABLED } from "@/lib/features";
 
 type NotificationBellProps = {
   userRole: string;
@@ -39,7 +40,7 @@ export function NotificationBell({
 
   // Creator roster invites — only enabled when the user owns a creator profile.
   const inviteQuery = trpc.rosterInvite.listForCurrentUser.useQuery(undefined, {
-    enabled: hasCreatorProfile,
+    enabled: hasCreatorProfile && TALENT_MANAGERS_ENABLED,
     refetchInterval: POLL_INTERVAL_MS,
     refetchOnWindowFocus: true,
   });

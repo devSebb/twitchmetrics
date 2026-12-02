@@ -1,8 +1,10 @@
 import type { Metadata } from "next";
+import { notFound } from "next/navigation";
+import { TALENT_MANAGERS_ENABLED, talentManagerMetadata } from "@/lib/features";
 import { SITE_URL, SITE_NAME, TWITTER_HANDLE } from "@/lib/constants/seo";
 import { SolutionPage } from "@/components/marketing/SolutionPage";
 
-export const metadata: Metadata = {
+export const metadata: Metadata = talentManagerMetadata({
   title: "For Talent Managers",
   description:
     "Bring the creators you represent into one workspace. Keep track of invitations, review shared performance and prepare exports for your next conversation.",
@@ -17,7 +19,7 @@ export const metadata: Metadata = {
     title: `For Talent Managers | ${SITE_NAME}`,
   },
   alternates: { canonical: `${SITE_URL}/solutions/talent-managers` },
-};
+});
 const content = {
   audience: "talent managers",
   title: "Your roster. In focus",
@@ -107,5 +109,6 @@ const content = {
   ],
 };
 export default function Page() {
+  if (!TALENT_MANAGERS_ENABLED) notFound();
   return <SolutionPage {...content} />;
 }

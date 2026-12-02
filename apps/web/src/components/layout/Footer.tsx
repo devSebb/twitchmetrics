@@ -3,6 +3,7 @@ import { Wordmark } from "@/components/brand/Wordmark";
 import { Container } from "@/components/ui/Editorial";
 import { CookiePreferencesButton } from "@/components/legal/CookieNotice";
 import { NewsletterForm } from "./NewsletterForm";
+import { TALENT_MANAGERS_ENABLED } from "@/lib/features";
 const sections = [
   {
     title: "Explore",
@@ -18,7 +19,9 @@ const sections = [
     links: [
       ["Claim your profile", "/claim"],
       ["For creators", "/solutions/creators"],
-      ["For talent managers", "/solutions/talent-managers"],
+      ...(TALENT_MANAGERS_ENABLED
+        ? [["For talent managers", "/solutions/talent-managers"]]
+        : []),
     ],
   },
   {

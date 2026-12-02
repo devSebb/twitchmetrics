@@ -3,6 +3,7 @@ import { NextResponse } from "next/server";
 import { z } from "zod";
 import { prisma } from "@twitchmetrics/database";
 import { rateLimitOrResponse } from "@/app/api/_lib/rateLimit";
+import { ROLE_UNAVAILABLE_MESSAGE, isSelectableRole } from "@/lib/features";
 import {
   appOrigin,
   replaceableUnconfirmedAccountId,
@@ -32,6 +33,13 @@ export async function POST(request: Request) {
   if (!parsed.success) {
     return NextResponse.json(
       { error: "Invalid registration payload" },
+      { status: 400 },
+    );
+  }
+
+  if (!isSelectableRole(parsed.data.role)) {
+    return NextResponse.json(
+      { error: ROLE_UNAVAILABLE_MESSAGE },
       { status: 400 },
     );
   }

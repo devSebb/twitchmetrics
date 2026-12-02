@@ -1,6 +1,7 @@
 import Link from "next/link";
 import { Wordmark } from "@/components/brand/Wordmark";
 import { AppearanceProvider } from "@/components/ui/Appearance";
+import { TALENT_MANAGERS_ENABLED } from "@/lib/features";
 
 export default function AuthLayout({
   children,
@@ -33,8 +34,9 @@ export default function AuthLayout({
               Get noticed<span className="text-n-red">.</span>
             </h2>
             <p className="mt-8 max-w-md text-lg leading-relaxed text-n-slate">
-              Bring your creator profile, connected insights and talent roster
-              into one place.
+              {TALENT_MANAGERS_ENABLED
+                ? "Bring your creator profile, connected insights and talent roster into one place."
+                : "Bring your creator profile and connected insights into one place."}
             </p>
           </div>
           <p className="hidden text-sm text-n-slate lg:block">

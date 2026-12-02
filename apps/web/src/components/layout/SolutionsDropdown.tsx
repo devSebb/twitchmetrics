@@ -33,6 +33,19 @@ export function SolutionsDropdown() {
     };
   }, [open]);
 
+  // A menu with one entry is just a link.
+  const [onlyLink] = SOLUTION_LINKS;
+  if (SOLUTION_LINKS.length === 1 && onlyLink) {
+    return (
+      <Link
+        href={onlyLink.href}
+        className="whitespace-nowrap py-2 text-sm font-medium text-[var(--noticed-slate)] transition-colors hover:text-[var(--noticed-ink)]"
+      >
+        For {onlyLink.label}
+      </Link>
+    );
+  }
+
   return (
     <div
       ref={containerRef}

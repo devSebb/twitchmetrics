@@ -1,7 +1,10 @@
 import { z } from "zod";
 import { TRPCError } from "@trpc/server";
-import { protectedProcedure } from "../middleware";
-import { publicProcedure, router } from "../root";
+import {
+  protectedProcedure as signedInProcedure,
+  requireTalentManagers,
+} from "../middleware";
+import { publicProcedure as openProcedure, router } from "../root";
 import {
   checkRateLimit,
   hashInviteToken,
@@ -63,6 +66,11 @@ export type InviteLookupResult =
       expiredAt: Date;
     }
   | ({ kind: "pending" } & InviteSummary);
+
+// Invitations are part of the talent manager feature: every endpoint here
+// is refused while that feature is switched off.
+const publicProcedure = openProcedure.use(requireTalentManagers);
+const protectedProcedure = signedInProcedure.use(requireTalentManagers);
 
 export const rosterInviteRouter = router({
   /**

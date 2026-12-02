@@ -1,5 +1,6 @@
 import type { Metadata } from "next";
 import { notFound, redirect } from "next/navigation";
+import { TALENT_MANAGERS_ENABLED, talentManagerMetadata } from "@/lib/features";
 import { prisma } from "@twitchmetrics/database";
 import { getSession } from "@/server/auth-cache";
 import { serializeBigInt } from "@/app/api/_lib/serialize";
@@ -17,13 +18,14 @@ export async function generateMetadata({
   params,
 }: PageProps): Promise<Metadata> {
   const { slug } = await params;
-  return {
+  return talentManagerMetadata({
     title: `Manage ${slug}`,
     robots: { index: false, follow: false },
-  };
+  });
 }
 
 export default async function TalentManagerCreatorPage({ params }: PageProps) {
+  if (!TALENT_MANAGERS_ENABLED) notFound();
   const session = await getSession();
   if (!session?.user?.id) redirect("/login");
   if (session.user.role !== "talent_manager") redirect("/dashboard");

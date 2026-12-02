@@ -13,6 +13,7 @@ import {
   TWITTER_HANDLE,
   DEFAULT_OG_IMAGE,
 } from "@/lib/constants/seo";
+import { TALENT_MANAGERS_ENABLED } from "@/lib/features";
 
 const PAGE_PATH = "/contact";
 const CANONICAL = `${SITE_URL}${PAGE_PATH}`;
@@ -56,7 +57,9 @@ const EXPECTATIONS = [
   {
     icon: UsersThree,
     title: "Creators & agencies",
-    body: "Whether you manage one channel or a full roster, tell us what you're working on and we'll point you the right way.",
+    body: TALENT_MANAGERS_ENABLED
+      ? "Whether you manage one channel or a full roster, tell us what you're working on and we'll point you the right way."
+      : "Tell us what you're working on and we'll point you the right way.",
   },
 ] as const;
 

@@ -2,6 +2,7 @@
 
 import { useState } from "react";
 import { RolePicker, type OnboardingRole } from "@/components/onboarding";
+import { TALENT_MANAGERS_ENABLED } from "@/lib/features";
 import { RegisterForm } from "./RegisterForm";
 import { SocialLoginButtons } from "./SocialLoginButtons";
 
@@ -21,7 +22,10 @@ export function RegisterFlow({
   callbackUrl,
   socialProviders,
 }: RegisterFlowProps) {
-  const [role, setRole] = useState<OnboardingRole | null>(null);
+  // With one kind of account on offer there is nothing to ask.
+  const [role, setRole] = useState<OnboardingRole | null>(
+    TALENT_MANAGERS_ENABLED ? null : "creator",
+  );
 
   if (!role) {
     return (
@@ -36,23 +40,25 @@ export function RegisterFlow({
 
   return (
     <div className="space-y-5 text-left">
-      <div className="flex items-center justify-between rounded-lg border border-n-line bg-n-surface px-3 py-2">
-        <div className="min-w-0">
-          <p className="text-xs uppercase tracking-wider text-n-slate">
-            Signing up as
-          </p>
-          <p className="truncate text-sm font-semibold text-n-ink">
-            {ROLE_LABELS[role]}
-          </p>
+      {TALENT_MANAGERS_ENABLED && (
+        <div className="flex items-center justify-between rounded-lg border border-n-line bg-n-surface px-3 py-2">
+          <div className="min-w-0">
+            <p className="text-xs uppercase tracking-wider text-n-slate">
+              Signing up as
+            </p>
+            <p className="truncate text-sm font-semibold text-n-ink">
+              {ROLE_LABELS[role]}
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => setRole(null)}
+            className="shrink-0 text-xs text-n-ink underline-offset-2 hover:text-n-ink hover:underline"
+          >
+            Change
+          </button>
         </div>
-        <button
-          type="button"
-          onClick={() => setRole(null)}
-          className="shrink-0 text-xs text-n-ink underline-offset-2 hover:text-n-ink hover:underline"
-        >
-          Change
-        </button>
-      </div>
+      )}
 
       {socialProviders.length > 0 ? (
         <>

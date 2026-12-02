@@ -4,6 +4,7 @@ import { useState } from "react";
 import { QueryError } from "@/components/ui/QueryError";
 import { trpc } from "@/lib/trpc";
 import { Button, Card, Skeleton } from "@/components/ui";
+import { TALENT_MANAGERS_ENABLED } from "@/lib/features";
 
 const ROLE_OPTIONS = [
   { value: "", label: "All Roles" },
@@ -171,7 +172,17 @@ export function UserManagement() {
                       className={`rounded-full border-0 px-2 py-0.5 text-[10px] font-medium outline-none cursor-pointer ${ROLE_COLORS[user.role] ?? ROLE_COLORS.creator}`}
                     >
                       <option value="creator">Creator</option>
-                      <option value="talent_manager">Talent Manager</option>
+                      {/* Switched off: still shown for an account that
+                          already has the role, but cannot be chosen. */}
+                      {(TALENT_MANAGERS_ENABLED ||
+                        user.role === "talent_manager") && (
+                        <option
+                          value="talent_manager"
+                          disabled={!TALENT_MANAGERS_ENABLED}
+                        >
+                          Talent Manager
+                        </option>
+                      )}
                       <option value="admin">Admin</option>
                     </select>
                   </td>

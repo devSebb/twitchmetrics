@@ -3,6 +3,10 @@ import { Platform, SnapshotTier } from "@twitchmetrics/database";
 import { TRPCError } from "@trpc/server";
 import { adminProcedure } from "../middleware";
 import { router } from "../root";
+import {
+  ROLE_UNAVAILABLE_MESSAGE,
+  TALENT_MANAGERS_ENABLED,
+} from "@/lib/features";
 import { logAudit } from "@/server/services/audit";
 import {
   detachProfileFromUser,
@@ -335,6 +339,12 @@ export const adminRouter = router({
         throw new TRPCError({
           code: "BAD_REQUEST",
           message: "Cannot change your own role.",
+        });
+      }
+      if (input.role === "talent_manager" && !TALENT_MANAGERS_ENABLED) {
+        throw new TRPCError({
+          code: "BAD_REQUEST",
+          message: ROLE_UNAVAILABLE_MESSAGE,
         });
       }
 

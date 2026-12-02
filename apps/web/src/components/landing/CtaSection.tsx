@@ -3,10 +3,13 @@ import {
   Container,
   SectionHeading,
 } from "@/components/ui/Editorial";
+import { TALENT_MANAGERS_ENABLED } from "@/lib/features";
 const questions = [
   [
     "Is Noticed free for creators?",
-    "Yes. Finding, claiming and sharing your creator media kit is free. Talent-manager tools and custom reports are separate offerings.",
+    TALENT_MANAGERS_ENABLED
+      ? "Yes. Finding, claiming and sharing your creator media kit is free. Talent-manager tools and custom reports are separate offerings."
+      : "Yes. Finding, claiming and sharing your creator media kit is free. Custom reports are a separate offering.",
   ],
   [
     "Where do the numbers come from?",
@@ -24,10 +27,14 @@ const questions = [
     "What if I cannot find my profile?",
     "Try your platform username or another spelling. Search can also suggest untracked Twitch channels. Create an account to use the supported claiming and connection flows.",
   ],
-  [
-    "Can I manage a roster here?",
-    "Yes. Invite the creators you represent. They must accept and authorise access before you can see their permitted private analytics or include them in authorised exports.",
-  ],
+  ...(TALENT_MANAGERS_ENABLED
+    ? [
+        [
+          "Can I manage a roster here?",
+          "Yes. Invite the creators you represent. They must accept and authorise access before you can see their permitted private analytics or include them in authorised exports.",
+        ],
+      ]
+    : []),
 ];
 export function CtaSection() {
   return (

@@ -2,7 +2,9 @@ import type { Metadata } from "next";
 import { redirect } from "next/navigation";
 import { prisma } from "@twitchmetrics/database";
 import { OnboardingWizard } from "@/components/onboarding";
+import { ManagerComingSoon } from "@/components/dashboard/ManagerComingSoon";
 import { auth } from "@/lib/auth";
+import { TALENT_MANAGERS_ENABLED } from "@/lib/features";
 
 export const metadata: Metadata = {
   title: "Onboarding",
@@ -29,6 +31,9 @@ export default async function OnboardingPage() {
   });
 
   const dbRole = user?.role ?? session.user.role ?? "creator";
+  if (dbRole === "talent_manager" && !TALENT_MANAGERS_ENABLED) {
+    return <ManagerComingSoon />;
+  }
   const initialRole: "creator" | "talent_manager" =
     dbRole === "talent_manager" ? "talent_manager" : "creator";
   const roleConfirmed = Boolean(user?.roleSelectedAt);
@@ -44,7 +49,8 @@ export default async function OnboardingPage() {
       <OnboardingWizard
         initialName={user?.name ?? session.user.name ?? null}
         initialRole={initialRole}
-        roleConfirmed={roleConfirmed}
+        // With one role on offer there is nothing to choose.
+        roleConfirmed={roleConfirmed || !TALENT_MANAGERS_ENABLED}
       />
     </div>
   );

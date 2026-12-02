@@ -18,6 +18,7 @@ import {
 } from "@/components/landing";
 import { getTrendingCreators } from "@/server/services/trending";
 import type { Platform } from "@twitchmetrics/database";
+import { TALENT_MANAGERS_ENABLED } from "@/lib/features";
 
 /** Hero carousel shows the fastest-growing creators; the Trending Creators
  * card lower down continues the same ranking from where the carousel stops. */
@@ -166,7 +167,7 @@ export default async function LandingPage() {
           topGames={topGames}
           trendingCreators={trendingCreators}
         />
-        <AudienceSplit />
+        {TALENT_MANAGERS_ENABLED && <AudienceSplit />}
         <CtaSection />
       </div>
     </>
