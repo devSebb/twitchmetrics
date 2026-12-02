@@ -286,31 +286,31 @@ async function rankChannelRows(opts: {
   skip: number;
 }): Promise<string[]> {
   const limit = opts.skip + opts.take + CANDIDATE_SLACK;
-  const candidates =
+  // The limit counts listed creators only. Counting every channel row first
+  // and dropping the unlisted ones after left the peak tabs without rows
+  // further down (2026-12-02: Kick from page 40, YouTube before page 100),
+  // because the share of unlisted channels grows down the list.
+  const rows =
     opts.sort === "peak"
-      ? Prisma.sql`
-        SELECT "creatorProfileId" AS id, "hoursWatched30d" AS h,
-               "airtimeMinutes30d" AS air, "peakViewers30d" AS pk
-        FROM "ShLiveMetric"
-        WHERE date = ${opts.date}::date AND level = 'channel'
-          AND platform = ${opts.shPlatform}
-        ORDER BY "peakViewers30d" DESC
-        LIMIT ${limit}`
-      : Prisma.sql`
-        SELECT "creatorProfileId" AS id, "hoursWatched30d" AS h,
-               "airtimeMinutes30d" AS air, "peakViewers30d" AS pk
-        FROM "ShLiveMetric"
-        WHERE date = ${opts.date}::date AND level = 'channel'
-          AND platform = ${opts.shPlatform}
-          AND "airtimeMinutes30d" >= ${AVG_MIN_AIRTIME_MINUTES}
-        ORDER BY "avgViewers30d" DESC
-        LIMIT ${limit}`;
-  const rows = await db.$queryRaw<Array<{ id: string }>>(Prisma.sql`
-    WITH candidates AS (${candidates})
-    SELECT cp.id
-    FROM "CreatorProfile" cp
-    WHERE cp.id IN (SELECT id FROM candidates) AND ${DISCOVERABLE_CREATOR_SQL}
-  `);
+      ? await db.$queryRaw<Array<{ id: string }>>(Prisma.sql`
+        SELECT cp.id
+        FROM "ShLiveMetric" m
+        JOIN "CreatorProfile" cp ON cp.id = m."creatorProfileId"
+        WHERE m.date = ${opts.date}::date AND m.level = 'channel'
+          AND m.platform = ${opts.shPlatform}
+          AND ${DISCOVERABLE_CREATOR_SQL}
+        ORDER BY m."peakViewers30d" DESC
+        LIMIT ${limit}`)
+      : await db.$queryRaw<Array<{ id: string }>>(Prisma.sql`
+        SELECT cp.id
+        FROM "ShLiveMetric" m
+        JOIN "CreatorProfile" cp ON cp.id = m."creatorProfileId"
+        WHERE m.date = ${opts.date}::date AND m.level = 'channel'
+          AND m.platform = ${opts.shPlatform}
+          AND m."airtimeMinutes30d" >= ${AVG_MIN_AIRTIME_MINUTES}
+          AND ${DISCOVERABLE_CREATOR_SQL}
+        ORDER BY m."avgViewers30d" DESC
+        LIMIT ${limit}`);
   // Scored on the figures the list prints (loadPlatformLiveTotals): every
   // channel the creator has on the platform, not only the ones among the
   // candidates, with their overlapping airtime counted once.

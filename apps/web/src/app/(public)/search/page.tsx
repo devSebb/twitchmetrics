@@ -15,6 +15,7 @@ import {
   type SearchType,
 } from "@/lib/search";
 import { LOOKUP_CREATOR_SQL } from "@/server/services/creator-visibility";
+import { creatorSearchSql } from "@/server/services/creator-search";
 
 const RESULTS_PER_PAGE = 20;
 
@@ -51,6 +52,7 @@ type UntrackedCreator = {
 async function searchDatabase(query: string, type: SearchType, page: number) {
   const offset = (page - 1) * RESULTS_PER_PAGE;
   const scopes = getSearchScopes(type);
+  const creatorSearch = creatorSearchSql(query);
 
   const [creators, games, creatorCountResult, gameCountResult] =
     await Promise.all([
@@ -64,13 +66,10 @@ async function searchDatabase(query: string, type: SearchType, page: number) {
                 cp.slug,
                 cp."avatarUrl",
                 cp."totalFollowers",
-                similarity(cp."searchText", ${query}) AS relevance
+                ${creatorSearch.relevance} AS relevance
               FROM "CreatorProfile" cp
               WHERE ${LOOKUP_CREATOR_SQL}
-                AND (
-                  cp."searchText" % ${query}
-                  OR cp."searchText" ILIKE '%' || ${query} || '%'
-                )
+                AND ${creatorSearch.matches}
               ORDER BY relevance DESC, cp."totalFollowers" DESC
               LIMIT ${RESULTS_PER_PAGE} OFFSET ${offset}
             `),
@@ -101,10 +100,7 @@ async function searchDatabase(query: string, type: SearchType, page: number) {
             SELECT COUNT(*)::int AS count
             FROM "CreatorProfile" cp
             WHERE ${LOOKUP_CREATOR_SQL}
-              AND (
-                cp."searchText" % ${query}
-                OR cp."searchText" ILIKE '%' || ${query} || '%'
-              )
+              AND ${creatorSearch.matches}
           `),
 
       !scopes.games

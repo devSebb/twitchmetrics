@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import type { Platform } from "@twitchmetrics/database";
 import {
   aggregateCreatorRollups,
   aggregateShRollups,
@@ -7,10 +8,13 @@ import {
   computeFollowerGain,
   combineViewerStats,
   completeDayWindow,
+  daysBeforeRecent,
   extractSnapshotViewerStats,
+  RECENT_LIVE_DAYS,
   rollupWindowStart,
   viewerMetricsFromExtended,
   vodIntervalsByDay,
+  withRecentLiveTotals,
   type CreatorRollupDay,
   type ShRollupTotals,
 } from "./streaming-stats";
@@ -895,5 +899,76 @@ describe("computeFollowerGain, partial (6M / 1Y)", () => {
         year,
       ).gain,
     ).toBeNull();
+  });
+});
+
+describe("6M / 1Y totals with Stream Hatchet's newest 90 days", () => {
+  const older = {
+    airTimeSeconds: 100 * 3600,
+    peakViewers: 50_000,
+    avgViewers: 10_000,
+    platforms: ["twitch"] as Platform[],
+    airtimePlatforms: ["twitch"] as Platform[],
+    viewerPlatforms: ["twitch"] as Platform[],
+    peakPlatforms: ["twitch"] as Platform[],
+  };
+  const olderSh = {
+    minutesWatched: 100 * 60 * 10_000,
+    watchedAirtimeSeconds: 100 * 3600,
+  };
+  const recent = {
+    airtimeMinutes: 300 * 60,
+    hoursWatched: 300 * 20_000,
+    avgViewers: 20_000,
+    peakViewers: 134_348,
+    platforms: ["kick", "twitch"] as Platform[],
+  };
+
+  it("cuts the newest 90 days off the window for our own rollups", () => {
+    const window = completeDayWindow(180, new Date("2026-11-29T00:00:00Z"));
+    const before = daysBeforeRecent(window, RECENT_LIVE_DAYS);
+    expect(before.start).toEqual(window.start);
+    expect(before.end.toISOString()).toBe("2026-09-01T00:00:00.000Z");
+    expect(before.lastDay.toISOString()).toBe("2026-08-31T00:00:00.000Z");
+  });
+
+  it("adds airtime, keeps the higher peak and averages over all airtime", () => {
+    const totals = withRecentLiveTotals(older, olderSh, recent);
+    expect(totals.airTimeSeconds).toBe(400 * 3600);
+    expect(totals.peakViewers).toBe(134_348);
+    expect(totals.peakCombined).toBe(true);
+    // (100 h x 10,000 + 300 h x 20,000) / 400 h
+    expect(totals.avgViewers).toBe(17_500);
+    expect(totals.platforms.sort()).toEqual(["kick", "twitch"]);
+  });
+
+  it("keeps an older, higher peak as a single-platform peak", () => {
+    const totals = withRecentLiveTotals(
+      { ...older, peakViewers: 200_000 },
+      olderSh,
+      recent,
+    );
+    expect(totals.peakViewers).toBe(200_000);
+    expect(totals.peakCombined).toBe(false);
+    expect(totals.peakPlatforms).toEqual(["twitch"]);
+  });
+
+  it("equals Stream Hatchet's 90 days when we hold nothing older", () => {
+    const totals = withRecentLiveTotals(
+      {
+        airTimeSeconds: null,
+        peakViewers: null,
+        avgViewers: null,
+        platforms: [],
+        airtimePlatforms: [],
+        viewerPlatforms: [],
+        peakPlatforms: [],
+      },
+      null,
+      recent,
+    );
+    expect(totals.airTimeSeconds).toBe(300 * 3600);
+    expect(totals.peakViewers).toBe(134_348);
+    expect(totals.avgViewers).toBe(20_000);
   });
 });

@@ -12,6 +12,9 @@ import {
   clipVodsToWindow,
   combineViewerStats,
   completeDayWindow,
+  daysBeforeRecent,
+  RECENT_LIVE_DAYS,
+  withRecentLiveTotals,
   computeFollowerGain,
   extractSnapshotViewerStats,
   FOLLOWER_VERIFY_TOLERANCE_DAYS,
@@ -497,7 +500,30 @@ export const snapshotRouter = router({
       ) {
         window = completeDayWindow(days, liveTotals.date);
       }
+      // 6M and 1Y: Stream Hatchet's 90-day totals for the newest 90 days and
+      // our daily rollups only for the days before them, so a longer period
+      // can never show less than 3M does (audit 2026-12-01: 6M airtime was
+      // below 3M on 108 of 547 creators, the rollups hold fewer channels).
+      const recentTotals =
+        days > RECENT_LIVE_DAYS
+          ? await getCreatorLiveTotals(
+              ctx.prisma,
+              input.creatorProfileId,
+              RECENT_LIVE_DAYS,
+              window.lastDay,
+            ).catch(() => null)
+          : null;
+      if (
+        recentTotals &&
+        recentTotals.date.getTime() !== window.lastDay.getTime()
+      ) {
+        window = completeDayWindow(days, recentTotals.date);
+      }
       const since = window.start;
+      // The days our own rollups and VODs are read for.
+      const rollupWindow = recentTotals
+        ? daysBeforeRecent(window, RECENT_LIVE_DAYS)
+        : window;
 
       // Fetch snapshots with extendedMetrics for viewer stats
       const snapshots = await ctx.prisma.metricSnapshot.findMany({
@@ -581,7 +607,7 @@ export const snapshotRouter = router({
               startedAt: new Date(v.createdAt),
               durationSeconds: v.durationSeconds,
             })),
-            window,
+            rollupWindow,
           );
           if (twitchVods.length > 0) {
             twitchApiStreamCount = twitchVods.length;
@@ -620,7 +646,7 @@ export const snapshotRouter = router({
       const creatorRollups = await ctx.prisma.creatorDailyRollup.findMany({
         where: {
           creatorProfileId: input.creatorProfileId,
-          date: { gte: since, lte: window.lastDay },
+          date: { gte: since, lte: rollupWindow.lastDay },
         },
         select: {
           date: true,
@@ -653,7 +679,7 @@ export const snapshotRouter = router({
       } else if (streamHatchetWhere.length > 0) {
         const rollups = await ctx.prisma.channelDailyRollup.findMany({
           where: {
-            date: { gte: since, lte: window.lastDay },
+            date: { gte: since, lte: rollupWindow.lastDay },
             OR: streamHatchetWhere,
           },
           select: {
@@ -751,30 +777,47 @@ export const snapshotRouter = router({
       // counted once, the average over that airtime, and the peak of all
       // platforms at the same moment, as Stream Hatchet BI shows them.
       // Avg Airtime and followers are not in its file and stay as computed.
-      const totals = liveTotals
-        ? {
-            airTimeSeconds: liveTotals.airtimeMinutes * 60,
-            peakViewers: liveTotals.peakViewers,
-            avgViewers: Math.round(liveTotals.avgViewers),
-            platforms: [
-              ...new Set<Platform>([...allPlatforms, ...liveTotals.platforms]),
-            ],
-            airtimePlatforms: liveTotals.platforms,
-            viewerPlatforms: liveTotals.platforms,
-            peakPlatforms: liveTotals.platforms,
-            peakCombined: true,
-          }
-        : {
-            airTimeSeconds,
-            peakViewers,
-            avgViewers,
-            platforms: [...allPlatforms] as Platform[],
-            airtimePlatforms: [...airtimePlatforms],
-            viewerPlatforms,
-            peakPlatforms: peakPlatform ? [peakPlatform] : [],
-            // The best single platform, not all of them at the same moment.
-            peakCombined: false,
-          };
+      const totals = recentTotals
+        ? withRecentLiveTotals(
+            {
+              airTimeSeconds,
+              peakViewers,
+              avgViewers,
+              platforms: [...allPlatforms] as Platform[],
+              airtimePlatforms: [...airtimePlatforms],
+              viewerPlatforms,
+              peakPlatforms: peakPlatform ? [peakPlatform] : [],
+            },
+            shTotals,
+            recentTotals,
+          )
+        : liveTotals
+          ? {
+              airTimeSeconds: liveTotals.airtimeMinutes * 60,
+              peakViewers: liveTotals.peakViewers,
+              avgViewers: Math.round(liveTotals.avgViewers),
+              platforms: [
+                ...new Set<Platform>([
+                  ...allPlatforms,
+                  ...liveTotals.platforms,
+                ]),
+              ],
+              airtimePlatforms: liveTotals.platforms,
+              viewerPlatforms: liveTotals.platforms,
+              peakPlatforms: liveTotals.platforms,
+              peakCombined: true,
+            }
+          : {
+              airTimeSeconds,
+              peakViewers,
+              avgViewers,
+              platforms: [...allPlatforms] as Platform[],
+              airtimePlatforms: [...airtimePlatforms],
+              viewerPlatforms,
+              peakPlatforms: peakPlatform ? [peakPlatform] : [],
+              // The best single platform, not all of them at the same moment.
+              peakCombined: false,
+            };
 
       return {
         ...totals,

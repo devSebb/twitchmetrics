@@ -642,7 +642,13 @@ type GameTotals = {
   channelDays: number;
 };
 
-/** Catalog games' totals over a window, from every platform's daily rollup. */
+/**
+ * Catalog games' totals over a window, from Stream Hatchet's game file
+ * (ShGameDaily), the source of the game pages. The session rollups this read
+ * before hold only the channels in the session files: Fortnite's 30 days to
+ * 2026-12-01 were 48.7M hours there and 61.4M in the game file, and time on
+ * air was a small fraction of the game file's.
+ */
 async function categoryTotals(
   start: Date,
   end: Date,
@@ -660,10 +666,10 @@ async function categoryTotals(
     SELECT platform, "gameName",
            SUM("minutesWatched")::float8 AS mw,
            SUM("airtimeMinutes")::float8 AS air,
-           SUM("channelCount")::float8 AS ch
-    FROM "GameDailyRollup"
-    WHERE source = 'streamhatchet'
-      AND platform = ANY(${SH_PLATFORMS}::text[])
+           SUM(COALESCE("channelCount", 0))::float8 AS ch
+    FROM "ShGameDaily"
+    WHERE platform = ANY(${SH_PLATFORMS}::text[])
+      AND "gameName" <> ''
       AND date BETWEEN ${isoDay(start)}::date AND ${isoDay(end)}::date
     GROUP BY 1, 2
   `);
@@ -707,14 +713,16 @@ async function rankGameCreators(
   if (names.all.length === 0) return [];
   return prisma.$queryRaw<StreamRow[]>(Prisma.sql`
     WITH per_platform AS (
-      SELECT r."creatorProfileId" AS id, r.date, r.platform,
+      -- Stream Hatchet's channel and game file, as the game page's Most
+      -- Watched Channels. A channel left on a merged profile counts for the
+      -- profile it was merged into.
+      SELECT COALESCE(src."mergedIntoId", src.id) AS id, r.date, r.platform,
              SUM(r."minutesWatched") AS mw,
              SUM(r."airtimeMinutes") AS air,
              MAX(r."peakViewers") AS pk
-      FROM "ChannelGameDailyRollup" r
-      WHERE r.source = 'streamhatchet'
-        AND r.date BETWEEN ${isoDay(start)}::date AND ${isoDay(end)}::date
-        AND r."creatorProfileId" IS NOT NULL
+      FROM "ShChannelGameDaily" r
+      JOIN "CreatorProfile" src ON src.id = r."creatorProfileId"
+      WHERE r.date BETWEEN ${isoDay(start)}::date AND ${isoDay(end)}::date
         AND (
           (r.platform = ANY(${["twitch", "kick"]}::text[])
             AND r."gameName" = ANY(${names.all}::text[]))
@@ -796,13 +804,13 @@ async function buildCategoryAndGameRankings(
 
   if (SKIP_GAMES) return;
 
-  // Every spelling the rollups used for each game across both windows.
+  // Every spelling the game file used for each game across both windows.
   const spellings = await prisma.$queryRaw<
     { platform: string; gameName: string }[]
   >(Prisma.sql`
-    SELECT DISTINCT platform, "gameName" FROM "GameDailyRollup"
-    WHERE source = 'streamhatchet'
-      AND platform = ANY(${SH_PLATFORMS}::text[])
+    SELECT DISTINCT platform, "gameName" FROM "ShGameDaily"
+    WHERE platform = ANY(${SH_PLATFORMS}::text[])
+      AND "gameName" <> ''
       AND date BETWEEN ${isoDay(previousStart)}::date AND ${isoDay(end)}::date
   `);
   const namesByGame = new Map<string, Set<string>>();

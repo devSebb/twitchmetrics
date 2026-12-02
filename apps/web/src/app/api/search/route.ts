@@ -6,6 +6,7 @@ import { rateLimitOrResponse } from "@/app/api/_lib/rateLimit";
 import { cacheGet, cacheSet, CACHE_TTL } from "@/server/services/cache";
 import { getSearchScopes, normalizeSearchType } from "@/lib/search";
 import { LOOKUP_CREATOR_SQL } from "@/server/services/creator-visibility";
+import { creatorSearchSql } from "@/server/services/creator-search";
 
 type CreatorSearchRow = {
   id: string;
@@ -60,8 +61,9 @@ export async function GET(request: Request) {
   }
 
   const scopes = getSearchScopes(type);
+  const creatorSearch = creatorSearchSql(query);
 
-  const cacheKey = `search:v2:${type}:${query.toLowerCase()}`;
+  const cacheKey = `search:v3:${type}:${query.toLowerCase()}`;
   const cached = await cacheGet(cacheKey);
   if (cached) {
     return NextResponse.json(cached);
@@ -76,13 +78,10 @@ export async function GET(request: Request) {
             cp.slug,
             cp."avatarUrl",
             cp."totalFollowers",
-            similarity(cp."searchText", ${query}) AS relevance
+            ${creatorSearch.relevance} AS relevance
           FROM "CreatorProfile" cp
           WHERE ${LOOKUP_CREATOR_SQL}
-            AND (
-              cp."searchText" % ${query}
-              OR cp."searchText" ILIKE '%' || ${query} || '%'
-            )
+            AND ${creatorSearch.matches}
           ORDER BY relevance DESC, cp."totalFollowers" DESC
           LIMIT 10
         `);

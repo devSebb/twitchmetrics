@@ -17,10 +17,12 @@
  *                     avatarUrl/bannerUrl/bio when empty. Kick platformUserIds
  *                     from SH are not Kick broadcaster ids, so lookups go by
  *                     slug (= platformUsername).
- *   --activity        Set-based, from our own SH rollups: lastStreamAt +
- *                     isActiveLast30d from ChannelDailyRollup, primaryGameName
+ *   --activity        Set-based, from our own SH tables: lastStreamAt +
+ *                     isActiveLast30d from ChannelDailyRollup and
+ *                     ShChannelDaily (the later day wins), primaryGameName
  *                     (top game by minutes watched, last 30d) + primaryGameSlug
- *                     (Game.name match) from ChannelGameDailyRollup. Covers
+ *                     (Game.name match) from ShChannelGameDaily, or
+ *                     ChannelGameDailyRollup where that file has nothing. Covers
  *                     every UNCLAIMED profile, SH-born or API-born: the daily
  *                     `enrich-creators` job reads MetricSnapshot 500 profiles
  *                     at a time and cannot keep up (see the comment on the
@@ -617,23 +619,59 @@ async function activityPass() {
     WITH owned AS (
       SELECT cp.id FROM "CreatorProfile" cp WHERE ${UNCLAIMED_SQL}
     ),
-    act AS (
-      SELECT r."creatorProfileId" AS id,
-             MAX(COALESCE(r."lastStreamAt", r.date::timestamp)) AS last_stream_at,
-             BOOL_OR(r.date >= CURRENT_DATE - 30) AS active30
+    -- A channel left on a merged profile counts for the profile it was
+    -- merged into, as the creator's charts read it.
+    target AS (
+      SELECT src.id AS source_id, COALESCE(src."mergedIntoId", src.id) AS id
+      FROM "CreatorProfile" src
+      JOIN owned o ON o.id = COALESCE(src."mergedIntoId", src.id)
+    ),
+    -- Two sources, the later day wins. The session files alone miss channels
+    -- Stream Hatchet's daily channel file has: on 2026-12-02, 136,973 listed
+    -- creators with airtime in the last 7 days showed a "last streamed" over
+    -- 9 days old, and the channel file had 135,001 of them (trainwreckstv:
+    -- sessions end 11-16, channel file runs to 12-01).
+    days AS (
+      SELECT t.id, COALESCE(r."lastStreamAt", r.date::timestamp) AS at, r.date
       FROM "ChannelDailyRollup" r
-      JOIN owned o ON o.id = r."creatorProfileId"
+      JOIN target t ON t.source_id = r."creatorProfileId"
       WHERE r.date >= CURRENT_DATE - 90
+      UNION ALL
+      SELECT t.id, COALESCE(d."peakViewersAt", d.date::timestamp) AS at, d.date
+      FROM "ShChannelDaily" d
+      JOIN target t ON t.source_id = d."creatorProfileId"
+      WHERE d.date >= CURRENT_DATE - 90 AND d."airtimeMinutes" > 0
+    ),
+    act AS (
+      SELECT id,
+             MAX(at) AS last_stream_at,
+             BOOL_OR(date >= CURRENT_DATE - 30) AS active30
+      FROM days
       GROUP BY 1
     ),
     ${gameSlugCtes()},
-    g AS (
-      SELECT r."creatorProfileId" AS id, r."gameName", gs.slug, SUM(r."minutesWatched") AS mw
+    -- Main game from the daily channel-and-game file, the one Popular Games
+    -- reads; the session rollup only for a profile that file does not have.
+    file_games AS (
+      SELECT t.id, r.platform, r."gameName", SUM(r."minutesWatched") AS mw
+      FROM "ShChannelGameDaily" r
+      JOIN target t ON t.source_id = r."creatorProfileId"
+      WHERE r.date >= CURRENT_DATE - 30 AND r."gameName" <> ''
+      GROUP BY 1, 2, 3
+    ),
+    session_games AS (
+      SELECT t.id, r.platform, r."gameName", SUM(r."minutesWatched") AS mw
       FROM "ChannelGameDailyRollup" r
-      JOIN owned o ON o.id = r."creatorProfileId"
+      JOIN target t ON t.source_id = r."creatorProfileId"
+      WHERE r.date >= CURRENT_DATE - 30 AND r."gameName" IS NOT NULL AND r."gameName" <> ''
+        AND NOT EXISTS (SELECT 1 FROM file_games f WHERE f.id = t.id)
+      GROUP BY 1, 2, 3
+    ),
+    g AS (
+      SELECT r.id, r."gameName", gs.slug, SUM(r.mw) AS mw
+      FROM (SELECT * FROM file_games UNION ALL SELECT * FROM session_games) r
       LEFT JOIN game_slug gs ON gs.lname = ${NORM_SQL('r."gameName"')}
         AND NOT (r.platform IN ('yt', 'ytg') AND ${IS_YOUTUBE_CATEGORY_SQL('r."gameName"')})
-      WHERE r.date >= CURRENT_DATE - 30 AND r."gameName" IS NOT NULL AND r."gameName" <> ''
       GROUP BY 1, 2, 3
     ),
     -- One game's spellings add up before the top game is picked.

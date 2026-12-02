@@ -684,3 +684,74 @@ function partialFollowerGain(
   if (platforms.length === 0) return { gain: null, platforms: [], since: null };
   return { gain, platforms, since: new Date(sinceMs) };
 }
+
+/** The newest days of a 6M / 1Y period come from Stream Hatchet's 90-day totals. */
+export const RECENT_LIVE_DAYS = 90;
+
+/** `window` without its newest `recentDays` days. */
+export function daysBeforeRecent(
+  window: StatsWindow,
+  recentDays: number,
+): StatsWindow {
+  const end = new Date(window.end.getTime() - recentDays * DAY_MS);
+  return {
+    start: window.start,
+    end,
+    lastDay: new Date(end.getTime() - DAY_MS),
+  };
+}
+
+export type PeriodTotals = {
+  airTimeSeconds: number | null;
+  peakViewers: number | null;
+  avgViewers: number | null;
+  platforms: Platform[];
+  airtimePlatforms: Platform[];
+  viewerPlatforms: Platform[];
+  peakPlatforms: Platform[];
+};
+
+/**
+ * A 6M / 1Y period's totals: Stream Hatchet's own totals for the newest 90
+ * days (`recent`) plus ours for the days before them (`older`, with the
+ * rollup sums behind its average in `olderSh`). Airtime adds up, the peak is
+ * the higher of the two, and the average is all watch time over all the
+ * airtime it was measured on. So the period never shows less airtime or a
+ * lower peak than the 3M tile, which prints `recent` as it is.
+ */
+export function withRecentLiveTotals(
+  older: PeriodTotals,
+  olderSh: Pick<
+    ShRollupTotals,
+    "minutesWatched" | "watchedAirtimeSeconds"
+  > | null,
+  recent: {
+    airtimeMinutes: number;
+    hoursWatched: number;
+    avgViewers: number;
+    peakViewers: number;
+    platforms: Platform[];
+  },
+): PeriodTotals & { peakCombined: boolean } {
+  const recentPeakWins = recent.peakViewers >= (older.peakViewers ?? 0);
+  const watchedMinutes =
+    recent.airtimeMinutes + (olderSh?.watchedAirtimeSeconds ?? 0) / 60;
+  const minutesWatched =
+    recent.hoursWatched * 60 + (olderSh?.minutesWatched ?? 0);
+  const union = (a: Platform[], b: Platform[]) => [...new Set([...a, ...b])];
+  return {
+    airTimeSeconds: (older.airTimeSeconds ?? 0) + recent.airtimeMinutes * 60,
+    peakViewers: recentPeakWins ? recent.peakViewers : older.peakViewers,
+    avgViewers:
+      watchedMinutes > 0
+        ? Math.round(minutesWatched / watchedMinutes)
+        : Math.round(recent.avgViewers),
+    platforms: union(older.platforms, recent.platforms),
+    airtimePlatforms: union(older.airtimePlatforms, recent.platforms),
+    viewerPlatforms: union(older.viewerPlatforms, recent.platforms),
+    peakPlatforms: recentPeakWins ? recent.platforms : older.peakPlatforms,
+    // Stream Hatchet's peak is every platform at the same moment; ours is the
+    // best single platform.
+    peakCombined: recentPeakWins,
+  };
+}

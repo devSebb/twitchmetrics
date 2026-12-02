@@ -13,6 +13,7 @@ import {
   getStreamingStatsBatch,
   emptyStreamingStats,
 } from "@/server/services/creator-streaming-stats";
+import { creatorSearchSql } from "@/server/services/creator-search";
 import {
   getViewershipRankedIds,
   hasViewershipData,
@@ -159,9 +160,7 @@ function buildWhereClause(query: string | null, game: GameFilter | null) {
   const conditions: Prisma.Sql[] = [DISCOVERABLE_CREATOR_SQL];
 
   if (query) {
-    conditions.push(
-      Prisma.sql`(cp."searchText" % ${query} OR cp."searchText" ILIKE '%' || ${query} || '%')`,
-    );
+    conditions.push(creatorSearchSql(query).matches);
   }
 
   if (game) {
