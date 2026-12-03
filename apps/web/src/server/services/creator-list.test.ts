@@ -15,7 +15,12 @@ vi.mock("@/server/db", () => ({
 vi.mock("@/server/services/cache", () => ({
   cacheGet,
   cacheSet,
-  CACHE_TTL: { CREATOR_LIST: 120, CREATOR_TOTAL: 3600 },
+  CACHE_TTL: {
+    CREATOR_LIST: 120,
+    CREATOR_LIST_STALE: 86_400,
+    CREATOR_TOTAL: 3600,
+    CREATOR_TOTAL_STALE: 604_800,
+  },
 }));
 
 import {
@@ -60,7 +65,9 @@ describe("total count caching", () => {
   it("skips the COUNT query when the total key is warm", async () => {
     mockQueries({ total: 593_000 });
     cacheGet.mockImplementation(async (key: string) =>
-      key.startsWith("creators:total:") ? 593_000 : null,
+      key.startsWith("creators:total:")
+        ? { value: 593_000, storedAt: Date.now() }
+        : null,
     );
 
     const result = await listPublicCreators(params({ page: 40 }));
@@ -78,20 +85,16 @@ describe("total count caching", () => {
     await listPublicCreators(params({ page: 40 }));
 
     expect(cacheSet).toHaveBeenCalledWith(
-      "creators:total:v1:all",
-      593_000,
-      3600,
+      "creators:total:v2:all",
+      { value: 593_000, storedAt: expect.any(Number) },
+      604_800,
     );
-    const [, value] = cacheSet.mock.calls.find(([key]) =>
-      String(key).startsWith("creators:total:"),
-    )!;
-    expect(typeof value).toBe("number");
   });
 
   it("keys the total per platform", async () => {
     mockQueries({ total: 42 });
     await listPublicCreators(params({ platform: "twitch" }));
-    expect(cacheGet).toHaveBeenCalledWith("creators:total:v1:twitch");
+    expect(cacheGet).toHaveBeenCalledWith("creators:total:v2:twitch");
   });
 
   it("never caches a filtered total", async () => {
@@ -148,5 +151,151 @@ describe("deep pagination cap", () => {
     const result = await listPublicCreators(params());
     expect(result.meta.totalPages).toBe(4);
     expect(result.meta.hasMore).toBe(true);
+  });
+});
+
+describe("serving a stored list while it is recomputed", () => {
+  const stored = (ageSeconds: number) => ({
+    value: { data: [], meta: { total: 7 } },
+    storedAt: Date.now() - ageSeconds * 1000,
+  });
+
+  it("serves a list younger than 2 minutes without a query", async () => {
+    mockQueries({ total: 593_000 });
+    cacheGet.mockImplementation(async (key: string) =>
+      key.startsWith("creators:list:") ? stored(30) : null,
+    );
+
+    const result = await listPublicCreators(params({ sort: "trending" }));
+
+    expect(result.meta.total).toBe(7);
+    expect(queryRaw).not.toHaveBeenCalled();
+  });
+
+  it("serves an older list at once and recomputes it afterwards", async () => {
+    mockQueries({ total: 593_000 });
+    cacheGet.mockImplementation(async (key: string) =>
+      key.startsWith("creators:list:") ? stored(600) : null,
+    );
+
+    const result = await listPublicCreators(params({ sort: "trending" }));
+    expect(result.meta.total).toBe(7);
+
+    await vi.waitFor(() =>
+      expect(
+        cacheSet.mock.calls.some(([key]) =>
+          String(key).startsWith("creators:list:"),
+        ),
+      ).toBe(true),
+    );
+    const [, value, ttl] = cacheSet.mock.calls.find(([key]) =>
+      String(key).startsWith("creators:list:"),
+    )!;
+    expect(
+      (value as { value: { meta: { total: number } } }).value.meta.total,
+    ).toBe(593_000);
+    expect(ttl).toBe(86_400);
+  });
+
+  it("keeps deep pages and free-text lists for 2 minutes only", async () => {
+    mockQueries({ total: 593_000 });
+    await listPublicCreators(params({ page: 9 }));
+    await listPublicCreators(params({ query: "ninja" }));
+
+    const listTtls = cacheSet.mock.calls
+      .filter(([key]) => String(key).startsWith("creators:list:"))
+      .map(([, , ttl]) => ttl);
+    expect(listTtls).toEqual([120, 120]);
+  });
+});
+
+describe("trending order", () => {
+  const sqlText = (sql: { sql?: string }) => String(sql?.sql ?? "");
+
+  it("reads the first pages from the growth rows, not a full sort", async () => {
+    queryRaw.mockReset();
+    queryRaw.mockImplementation((sql: { sql?: string }) => {
+      const text = sqlText(sql);
+      if (text.includes("COUNT(*)"))
+        return Promise.resolve([{ total: 593_000n }]);
+      return Promise.resolve(
+        Array.from({ length: 32 }, (_, i) => ({ id: `rising-${i}` })),
+      );
+    });
+
+    await listPublicCreators(params({ sort: "trending" }));
+
+    const idQueries = queryRaw.mock.calls
+      .map(([sql]) => sqlText(sql))
+      .filter((text) => !text.includes("COUNT(*)"));
+    expect(idQueries).toHaveLength(1);
+    expect(idQueries[0]).toContain('FROM "CreatorGrowthRollup" cgr');
+  });
+
+  it("fills a page the rising creators do not fill with the flat ones", async () => {
+    queryRaw.mockReset();
+    queryRaw.mockImplementation((sql: { sql?: string }) => {
+      const text = sqlText(sql);
+      if (text.includes("COUNT(*)"))
+        return Promise.resolve([{ total: 593_000n }]);
+      if (text.includes("NOT EXISTS"))
+        return Promise.resolve(
+          Array.from({ length: 22 }, (_, i) => ({ id: `flat-${i}` })),
+        );
+      return Promise.resolve(
+        Array.from({ length: 10 }, (_, i) => ({ id: `rising-${i}` })),
+      );
+    });
+    findMany.mockClear();
+
+    await listPublicCreators(params({ sort: "trending", page: 2 }));
+
+    const flatQuery = queryRaw.mock.calls.find(([sql]) =>
+      sqlText(sql).includes("NOT EXISTS"),
+    )!;
+    // 22 rows wanted, from the start of the flat band.
+    expect((flatQuery[0] as { values: unknown[] }).values.slice(-2)).toEqual([
+      22, 0,
+    ]);
+    const where = (
+      findMany.mock.calls[0] as unknown as [{ where: { id: { in: string[] } } }]
+    )[0].where;
+    expect(where.id.in).toHaveLength(32);
+    expect(where.id.in[0]).toBe("rising-0");
+    expect(where.id.in[31]).toBe("flat-21");
+  });
+
+  it("runs the full sort when a page reaches the falling creators", async () => {
+    queryRaw.mockReset();
+    queryRaw.mockImplementation((sql: { sql?: string }) => {
+      const text = sqlText(sql);
+      if (text.includes("COUNT(*)")) return Promise.resolve([{ total: 3n }]);
+      if (text.includes("ORDER BY COALESCE("))
+        return Promise.resolve([{ id: "a" }, { id: "b" }, { id: "c" }]);
+      return Promise.resolve([{ id: "a" }]);
+    });
+
+    await listPublicCreators(
+      params({
+        sort: "trending",
+        game: { id: "g", slug: "small-game", name: "Small Game" },
+      }),
+    );
+
+    expect(
+      queryRaw.mock.calls.filter(([sql]) =>
+        sqlText(sql).includes("ORDER BY COALESCE("),
+      ),
+    ).toHaveLength(1);
+  });
+
+  it("runs the full sort for deep pages", async () => {
+    mockQueries({ total: 593_000 });
+    await listPublicCreators(params({ sort: "trending", page: 200 }));
+    const idQueries = queryRaw.mock.calls
+      .map(([sql]) => sqlText(sql))
+      .filter((text) => !text.includes("COUNT(*)"));
+    expect(idQueries).toHaveLength(1);
+    expect(idQueries[0]).toContain("ORDER BY COALESCE(");
   });
 });

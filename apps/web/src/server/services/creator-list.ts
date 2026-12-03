@@ -2,7 +2,8 @@ import { Prisma, type Platform } from "@twitchmetrics/database";
 import { db } from "@/server/db";
 import { serializeBigInt } from "@/app/api/_lib/serialize";
 import { buildMeta } from "@/app/api/_lib/pagination";
-import { cacheGet, cacheSet, CACHE_TTL } from "@/server/services/cache";
+import { CACHE_TTL } from "@/server/services/cache";
+import { cacheGetOrRefresh } from "@/server/services/cache-swr";
 import {
   DISCOVERABLE_CREATOR_SQL,
   DISCOVERABLE_CREATOR_WHERE,
@@ -133,7 +134,7 @@ function cappedMeta(total: number, page: number, limit: number) {
 
 function cacheKeyFor(params: CreatorListParams): string {
   return [
-    "creators:list:v7",
+    "creators:list:v8",
     `p${params.page}`,
     `l${params.limit}`,
     `s${params.sort}`,
@@ -156,8 +157,12 @@ function buildPlatformJoin(platform: Platform | null): Prisma.Sql {
   `;
 }
 
-function buildWhereClause(query: string | null, game: GameFilter | null) {
-  const conditions: Prisma.Sql[] = [DISCOVERABLE_CREATOR_SQL];
+function buildWhereClause(
+  query: string | null,
+  game: GameFilter | null,
+  extra: Prisma.Sql[] = [],
+) {
+  const conditions: Prisma.Sql[] = [DISCOVERABLE_CREATOR_SQL, ...extra];
 
   if (query) {
     conditions.push(creatorSearchSql(query).matches);
@@ -207,6 +212,99 @@ function getOrderClause(
 }
 
 /**
+ * The trending page without sorting every listed creator.
+ *
+ * getOrderClause("trending") scores each listed creator (about 920k) with a
+ * subquery and sorts them all: 3-3.5 s on prod. Only the ~49k creators with
+ * a growth row can score anything but 0, so the same order is read in three
+ * bands instead:
+ *   1. growth above 0, from CreatorGrowthRollup in delta7d order;
+ *   2. everyone scoring 0 (no growth row, an unknown or implausible one, or
+ *      a flat week), in followers order, which the list indexes serve;
+ *   3. negative growth: last, behind hundreds of thousands of rows in band
+ *      2, so in practice only a filtered list reaches it.
+ * Returns null when the page reaches band 3, or lies deeper than
+ * TRENDING_BANDS_MAX_OFFSET; the caller then runs the full sort.
+ * CreatorGrowthRollup holds one row per (creator, platform), so the
+ * subquery's "latest row" is that row.
+ */
+// Reading a band costs one profile lookup per row before the page. Up to
+// here that is milliseconds; at offset 10,000 it measured 11 s when the
+// rows were not in memory, against 3 s for the full sort.
+const TRENDING_BANDS_MAX_OFFSET = 3_200;
+
+async function queryTrendingIds(opts: {
+  platform: Platform | null;
+  query: string | null;
+  game: GameFilter | null;
+  limit: number;
+  skip: number;
+}): Promise<CreatorIdRow[] | null> {
+  const { platform, query, game, limit, skip } = opts;
+  if (skip + limit > TRENDING_BANDS_MAX_OFFSET) return null;
+  const joinClause = buildPlatformJoin(platform);
+  const rollupPlatform = platform
+    ? Prisma.sql`${platform}::"Platform"`
+    : Prisma.sql`cp."primaryPlatform"`;
+  const plausible = Prisma.sql`(cgr."pct7d" IS NULL OR cgr."pct7d" <= ${MAX_PLAUSIBLE_PCT_7D})`;
+  const followersOrder = platform
+    ? Prisma.sql`COALESCE(pa."followerCount", pa."subscriberCount") DESC NULLS LAST`
+    : Prisma.sql`cp."totalFollowers" DESC`;
+
+  const risingFrom = Prisma.sql`
+    FROM "CreatorGrowthRollup" cgr
+    JOIN "CreatorProfile" cp ON cp.id = cgr."creatorProfileId"
+    ${joinClause}
+    ${buildWhereClause(query, game, [
+      Prisma.sql`cgr.platform = ${rollupPlatform}`,
+      Prisma.sql`cgr."delta7d" > 0`,
+      plausible,
+    ])}
+  `;
+  const rising = await db.$queryRaw<CreatorIdRow[]>(Prisma.sql`
+    SELECT cp.id
+    ${risingFrom}
+    ORDER BY cgr."delta7d" DESC, ${followersOrder}
+    LIMIT ${limit}
+    OFFSET ${skip}
+  `);
+  if (rising.length === limit) return rising;
+
+  // How many rows of band 1 lie before this page. A partly filled page says
+  // so itself; an empty one past the first page needs the count.
+  let risingTotal = skip + rising.length;
+  if (rising.length === 0 && skip > 0) {
+    const rows = await db.$queryRaw<TotalRow[]>(Prisma.sql`
+      SELECT COUNT(*)::bigint AS total
+      ${risingFrom}
+    `);
+    risingTotal = Number(rows[0]?.total ?? 0n);
+  }
+
+  const need = limit - rising.length;
+  const flat = await db.$queryRaw<CreatorIdRow[]>(Prisma.sql`
+    SELECT cp.id
+    FROM "CreatorProfile" cp
+    ${joinClause}
+    ${buildWhereClause(query, game, [
+      Prisma.sql`NOT EXISTS (
+        SELECT 1 FROM "CreatorGrowthRollup" cgr
+        WHERE cgr."creatorProfileId" = cp.id
+          AND cgr.platform = ${rollupPlatform}
+          AND cgr."delta7d" <> 0
+          AND ${plausible}
+      )`,
+    ])}
+    ORDER BY ${followersOrder}
+    LIMIT ${need}
+    OFFSET ${Math.max(0, skip - risingTotal)}
+  `);
+  // Band 2 ran out inside this page: the rest is band 3.
+  if (flat.length < need) return null;
+  return [...rising, ...flat];
+}
+
+/**
  * Viewership/peak rank from Stream Hatchet daily rollups. Platforms without
  * stream data (instagram/tiktok/x) have no viewership ranking, and the
  * ranked candidate set ignores free text, so both cases fall back to the
@@ -238,13 +336,29 @@ export async function listPublicCreators(
     throw new ListOffsetOutOfRangeError(maxListPage(params.limit));
   }
 
-  const cacheKey = cacheKeyFor(params);
-  const cached = await cacheGet<CreatorListResult>(cacheKey);
-  if (cached) return cached;
+  return cacheGetOrRefresh(
+    cacheKeyFor(params),
+    {
+      freshSeconds: CACHE_TTL.CREATOR_LIST,
+      keepSeconds: keepsStaleCopy(params)
+        ? CACHE_TTL.CREATOR_LIST_STALE
+        : CACHE_TTL.CREATOR_LIST,
+    },
+    () => queryPublicCreators(params),
+  );
+}
 
-  const result = await queryPublicCreators(params);
-  await cacheSet(cacheKey, result, CACHE_TTL.CREATOR_LIST);
-  return result;
+/**
+ * Which lists keep a copy to serve while they are recomputed (see
+ * cacheGetOrRefresh). The viewership, trending and list-view queries take
+ * seconds when the database has to read from disk, and the 2-minute cache
+ * made the next visitor wait for them. Limited to the pages people open
+ * (first pages, no free text), so the copies kept in Redis stay a bounded
+ * set; everything else expires after 2 minutes as before.
+ */
+function keepsStaleCopy(params: CreatorListParams): boolean {
+  if (params.query || params.limit > 48) return false;
+  return params.game ? params.page === 1 : params.page <= 3;
 }
 
 async function queryPublicCreators(
@@ -266,26 +380,53 @@ async function queryPublicCreators(
    * those are index-bounded and their key space is unbounded.
    */
   const totalIsCacheable = !query && !game;
-  const totalCacheKey = `creators:total:v1:${platform ?? "all"}`;
+  const totalCacheKey = `creators:total:v2:${platform ?? "all"}`;
 
-  const resolveTotal = async (): Promise<number> => {
-    if (totalIsCacheable) {
-      // Stored as a plain number — Upstash cannot serialize a bigint.
-      const cached = await cacheGet<number>(totalCacheKey);
-      if (typeof cached === "number") return cached;
-    }
-
+  const countRows = async (): Promise<number> => {
     const rows = await db.$queryRaw<TotalRow[]>(Prisma.sql`
       SELECT COUNT(*)::bigint AS total
       FROM "CreatorProfile" cp
       ${joinClause}
       ${whereClause}
     `);
-    const value = Number(rows[0]?.total ?? 0n);
-    if (totalIsCacheable) {
-      await cacheSet(totalCacheKey, value, CACHE_TTL.CREATOR_TOTAL);
+    // A plain number — Upstash cannot serialize a bigint.
+    return Number(rows[0]?.total ?? 0n);
+  };
+
+  // A platform count reads both tables in full (1-5 s on prod). Past the
+  // hour the stored count is still served, and recounted after the response.
+  const resolveTotal = (): Promise<number> =>
+    totalIsCacheable
+      ? cacheGetOrRefresh(
+          totalCacheKey,
+          {
+            freshSeconds: CACHE_TTL.CREATOR_TOTAL,
+            keepSeconds: CACHE_TTL.CREATOR_TOTAL_STALE,
+          },
+          countRows,
+        )
+      : countRows();
+
+  const queryOrderedIds = async (): Promise<CreatorIdRow[]> => {
+    if (sort === "trending") {
+      const rows = await queryTrendingIds({
+        platform,
+        query,
+        game,
+        limit,
+        skip,
+      });
+      if (rows) return rows;
     }
-    return value;
+    return db.$queryRaw<CreatorIdRow[]>(Prisma.sql`
+      SELECT cp.id
+      FROM "CreatorProfile" cp
+      ${joinClause}
+      ${whereClause}
+      ${getOrderClause(sort, platform)}
+      LIMIT ${limit}
+      OFFSET ${skip}
+    `);
   };
 
   const [idRows, total] = await Promise.all([
@@ -297,15 +438,7 @@ async function queryPublicCreators(
           take: limit,
           skip,
         }).then((ids) => ids.map((id) => ({ id })))
-      : db.$queryRaw<CreatorIdRow[]>(Prisma.sql`
-          SELECT cp.id
-          FROM "CreatorProfile" cp
-          ${joinClause}
-          ${whereClause}
-          ${getOrderClause(sort, platform)}
-          LIMIT ${limit}
-          OFFSET ${skip}
-        `),
+      : queryOrderedIds(),
     resolveTotal(),
   ]);
 
