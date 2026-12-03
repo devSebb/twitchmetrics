@@ -101,6 +101,13 @@ jobs:
           npx tsx workers/streamhatchet-ingest-social-profiles.ts
           --refresh-followers --write
           --work-dir ${{ runner.temp }}/sh-social
+      # New follower readings just landed: recompute the follower change the
+      # creator cards show, so it does not wait for tomorrow's daily run.
+      - name: Follower change for every creator
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          DIRECT_URL: ${{ secrets.DIRECT_URL }}
+        run: npx tsx workers/growth-rollup.ts --write
 
   social-links:
     if: ${{ inputs.mode == 'social-links' }}
@@ -138,6 +145,13 @@ jobs:
           npx tsx workers/streamhatchet-ingest-social-profiles.ts
           --social-links --write
           --work-dir ${{ runner.temp }}/sh-social
+      # New follower readings just landed: recompute the follower change the
+      # creator cards show, so it does not wait for tomorrow's daily run.
+      - name: Follower change for every creator
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          DIRECT_URL: ${{ secrets.DIRECT_URL }}
+        run: npx tsx workers/growth-rollup.ts --write
 
   demographics:
     if: ${{ inputs.mode == 'demographics' }}

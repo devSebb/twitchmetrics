@@ -63,10 +63,9 @@ export async function getStreamHatchetAccounts(
     platformAccount: {
       findMany: (args: {
         where: {
-          OR: [
-            { creatorProfileId: string },
-            { creatorProfile: { mergedIntoId: string } },
-          ];
+          creatorProfile: {
+            OR: [{ id: string }, { mergedIntoId: string }];
+          };
           platform: { in: Platform[] };
         };
         select: {
@@ -81,10 +80,13 @@ export async function getStreamHatchetAccounts(
 ): Promise<StreamHatchetAccount[]> {
   return prisma.platformAccount.findMany({
     where: {
-      OR: [
-        { creatorProfileId },
-        { creatorProfile: { mergedIntoId: creatorProfileId } },
-      ],
+      // Both conditions sit on the profile, so the database finds the
+      // profiles by index first and then their accounts. Written as "this
+      // profile's accounts OR accounts of a merged profile" it read both
+      // whole tables on every profile view (about 2 s, 2026-12-02).
+      creatorProfile: {
+        OR: [{ id: creatorProfileId }, { mergedIntoId: creatorProfileId }],
+      },
       platform: { in: STREAMHATCHET_SUPPORTED_PLATFORMS },
     },
     select: {

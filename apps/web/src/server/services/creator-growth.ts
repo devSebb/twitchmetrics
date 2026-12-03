@@ -90,9 +90,21 @@ export function determineAcceleration(
 }
 
 /**
+ * A newest reading older than this supports no change figure: a weekly
+ * source is at most 8 days old on the day before its next reading.
+ */
+export const GROWTH_MAX_LATEST_AGE_DAYS = 9;
+
+/**
  * Pure growth computation over a creator+platform's snapshots (newest
  * first). Returns null when there are no snapshots at all; deltas/pcts are
  * null when the comparison snapshot for that window is missing.
+ *
+ * The windows are counted back from the NEWEST reading, not from `now`.
+ * Counted from `now`, an account read once a week (Stream Hatchet's social
+ * export) had a 7-day figure only on the two days after each reading, and
+ * six days after it the reading "7 days ago" was the newest one itself, a
+ * false flat 0. For an account polled every day the two are the same thing.
  */
 export function computeGrowthFromSnapshots(
   snapshots: SnapshotPoint[],
@@ -102,9 +114,14 @@ export function computeGrowthFromSnapshots(
 
   const latest = snapshots[0]!;
   const latestFollowers = latest.followerCount ?? 0n;
+  const anchorMs = latest.snapshotAt.getTime();
 
-  if (snapshots.length < 2) {
-    // A single observation cannot support any delta — all unknown.
+  if (
+    snapshots.length < 2 ||
+    now.getTime() - anchorMs > GROWTH_MAX_LATEST_AGE_DAYS * DAY_MS
+  ) {
+    // A single observation, or one too old to speak for today, cannot
+    // support any delta — all unknown.
     return {
       followerCount: latestFollowers,
       delta1d: null,
@@ -120,22 +137,22 @@ export function computeGrowthFromSnapshots(
 
   const snap1d = findClosestSnapshot(
     snapshots,
-    new Date(now.getTime() - 1 * DAY_MS),
+    new Date(anchorMs - 1 * DAY_MS),
     1,
   );
   const snap7d = findClosestSnapshot(
     snapshots,
-    new Date(now.getTime() - 7 * DAY_MS),
+    new Date(anchorMs - 7 * DAY_MS),
     2,
   );
   const snap14d = findClosestSnapshot(
     snapshots,
-    new Date(now.getTime() - 14 * DAY_MS),
+    new Date(anchorMs - 14 * DAY_MS),
     2,
   );
   const snap30d = findClosestSnapshot(
     snapshots,
-    new Date(now.getTime() - 30 * DAY_MS),
+    new Date(anchorMs - 30 * DAY_MS),
     3,
   );
 

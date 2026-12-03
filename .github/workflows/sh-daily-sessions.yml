@@ -168,6 +168,15 @@ jobs:
         if: ${{ !cancelled() }}
         run: npx tsx workers/enrich-sh-profiles.ts --activity --write
 
+      # The follower change (1, 7 and 30 days) of every account with follower
+      # readings, for the creator cards and trending lists. Until 2026-12 only
+      # the ~42,000 creators polled through the platform APIs had one and every
+      # other card read "Not enough history". Under a minute; also runs right
+      # after the weekly follower imports (sh-follower-freshness.yml).
+      - name: Follower change for every creator
+        if: ${{ !cancelled() }}
+        run: npx tsx workers/growth-rollup.ts --write
+
       - name: Health check
         if: ${{ always() }}
         run: npx tsx workers/check-ingestion-health.ts --days "$DAYS"

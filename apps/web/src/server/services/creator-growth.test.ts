@@ -113,3 +113,37 @@ describe("computeGrowthFromSnapshots", () => {
     expect(rollup.pct7d).toBe(0);
   });
 });
+
+describe("computeGrowthFromSnapshots, account read once a week", () => {
+  it("keeps the 7-day figure on every day until the next reading", () => {
+    // Readings 7 days apart; today is 1, 4 and 6 days after the newest one.
+    for (const age of [1, 4, 6]) {
+      const rollup = computeGrowthFromSnapshots(
+        [snap(age, 1100), snap(age + 7, 1000)],
+        NOW,
+      )!;
+      expect(rollup.delta7d).toBe(100n);
+      expect(rollup.pct7d).toBeCloseTo(10);
+    }
+  });
+
+  it("never compares the newest reading with itself", () => {
+    // Six days after a lone pair 20 days apart: no reading near 7 days
+    // before the newest one, so the figure is unknown, not a flat 0.
+    const rollup = computeGrowthFromSnapshots(
+      [snap(6, 1100), snap(26, 1000)],
+      NOW,
+    )!;
+    expect(rollup.delta7d).toBeNull();
+  });
+
+  it("gives no figure when the newest reading is too old", () => {
+    const rollup = computeGrowthFromSnapshots(
+      [snap(10, 1100), snap(17, 1000)],
+      NOW,
+    )!;
+    expect(rollup.followerCount).toBe(1100n);
+    expect(rollup.delta7d).toBeNull();
+    expect(rollup.trendDirection).toBe("FLAT");
+  });
+});
