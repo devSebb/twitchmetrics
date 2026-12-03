@@ -1,5 +1,5 @@
 import type { Metadata } from "next";
-import { Fragment } from "react";
+import { Fragment, cache } from "react";
 import { notFound } from "next/navigation";
 import { db } from "@/server/db";
 import { serializeBigInt } from "@/app/api/_lib/serialize";
@@ -54,7 +54,8 @@ export function generateStaticParams() {
 
 const WEEK_MS = 7 * 24 * 60 * 60 * 1000;
 
-async function getGame(slug: string) {
+// cache: the metadata and the page both ask for the game in one render.
+const getGame = cache(async (slug: string) => {
   const game = await db.game.findUnique({
     where: { slug },
     include: {
@@ -80,7 +81,7 @@ async function getGame(slug: string) {
 
   if (!game) return null;
   return serializeBigInt(game);
-}
+});
 
 /** Header rows for one figure: a platform that starts late says since when. */
 function headerRows(figures: SeriesFigures) {

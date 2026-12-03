@@ -16,6 +16,8 @@ import {
 } from "@/lib/search";
 import { LOOKUP_CREATOR_SQL } from "@/server/services/creator-visibility";
 import { creatorSearchSql } from "@/server/services/creator-search";
+import { CACHE_TTL } from "@/server/services/cache";
+import { cacheGetOrRefresh } from "@/server/services/cache-swr";
 
 const RESULTS_PER_PAGE = 20;
 
@@ -31,6 +33,8 @@ type SearchCreator = {
   totalFollowers: string;
   relevance: number;
 };
+
+type SearchCreatorRow = SearchCreator & { matchCount: number };
 
 type SearchGame = {
   id: string;
@@ -49,36 +53,62 @@ type UntrackedCreator = {
   isLive: boolean | null;
 };
 
-async function searchDatabase(query: string, type: SearchType, page: number) {
+/**
+ * The creator and category matches for one results page.
+ *
+ * A search scores every profile that resembles the query: 0.5-1 s when the
+ * profile table is in memory, 2-6 s when it is not (measured 2026-12-02).
+ * So a search someone has run before is answered from its stored result,
+ * which is recomputed after the response once it is 2 minutes old (see
+ * cacheGetOrRefresh). First pages of ordinary-length queries stay available
+ * for 6 hours; anything else for 2 minutes.
+ */
+function searchMatches(query: string, type: SearchType, page: number) {
+  const keepsStaleCopy = page === 1 && query.length <= 40;
+  return cacheGetOrRefresh(
+    `search:page:v1:${type}:${page}:${query.toLowerCase()}`,
+    {
+      freshSeconds: CACHE_TTL.SEARCH_RESULTS,
+      keepSeconds: keepsStaleCopy
+        ? CACHE_TTL.SEARCH_RESULTS_STALE
+        : CACHE_TTL.SEARCH_RESULTS,
+    },
+    () => queryMatches(query, type, page),
+  );
+}
+
+async function queryMatches(query: string, type: SearchType, page: number) {
   const offset = (page - 1) * RESULTS_PER_PAGE;
   const scopes = getSearchScopes(type);
   const creatorSearch = creatorSearchSql(query);
 
-  const [creators, games, creatorCountResult, gameCountResult] =
-    await Promise.all([
-      !scopes.creators
-        ? ([] as SearchCreator[])
-        : serializeBigInt(
-            await db.$queryRaw<SearchCreator[]>(Prisma.sql`
+  // matchCount: every creator match, counted while the rows are read for the
+  // ranking. A separate COUNT query read the same rows a second time.
+  const [creatorRows, games, gameCountResult] = await Promise.all([
+    !scopes.creators
+      ? ([] as SearchCreatorRow[])
+      : serializeBigInt(
+          await db.$queryRaw<SearchCreatorRow[]>(Prisma.sql`
               SELECT
                 cp.id,
                 cp."displayName",
                 cp.slug,
                 cp."avatarUrl",
                 cp."totalFollowers",
-                ${creatorSearch.relevance} AS relevance
+                ${creatorSearch.relevance} AS relevance,
+                COUNT(*) OVER()::int AS "matchCount"
               FROM "CreatorProfile" cp
               WHERE ${LOOKUP_CREATOR_SQL}
                 AND ${creatorSearch.matches}
               ORDER BY relevance DESC, cp."totalFollowers" DESC
               LIMIT ${RESULTS_PER_PAGE} OFFSET ${offset}
             `),
-          ),
+        ),
 
-      !scopes.games
-        ? ([] as SearchGame[])
-        : serializeBigInt(
-            await db.$queryRaw<SearchGame[]>(Prisma.sql`
+    !scopes.games
+      ? ([] as SearchGame[])
+      : serializeBigInt(
+          await db.$queryRaw<SearchGame[]>(Prisma.sql`
               SELECT
                 g.id,
                 g.name,
@@ -92,29 +122,44 @@ async function searchDatabase(query: string, type: SearchType, page: number) {
               ORDER BY relevance DESC, g."currentViewers" DESC
               LIMIT ${RESULTS_PER_PAGE} OFFSET ${offset}
             `),
-          ),
+        ),
 
-      !scopes.creators
-        ? Promise.resolve([{ count: 0 }] as { count: number }[])
-        : db.$queryRaw<{ count: number }[]>(Prisma.sql`
-            SELECT COUNT(*)::int AS count
-            FROM "CreatorProfile" cp
-            WHERE ${LOOKUP_CREATOR_SQL}
-              AND ${creatorSearch.matches}
-          `),
-
-      !scopes.games
-        ? Promise.resolve([{ count: 0 }] as { count: number }[])
-        : db.$queryRaw<{ count: number }[]>(Prisma.sql`
+    !scopes.games
+      ? Promise.resolve([{ count: 0 }] as { count: number }[])
+      : db.$queryRaw<{ count: number }[]>(Prisma.sql`
             SELECT COUNT(*)::int AS count
             FROM "Game" g
             WHERE g."searchText" % ${query}
                OR g."searchText" ILIKE '%' || ${query} || '%'
           `),
-    ]);
+  ]);
 
-  const creatorTotal = Number(creatorCountResult[0]?.count ?? 0);
+  // A page past the last match has no row to carry the count.
+  let creatorTotal = Number(creatorRows[0]?.matchCount ?? 0);
+  if (scopes.creators && creatorRows.length === 0 && offset > 0) {
+    const rows = await db.$queryRaw<{ count: number }[]>(Prisma.sql`
+      SELECT COUNT(*)::int AS count
+      FROM "CreatorProfile" cp
+      WHERE ${LOOKUP_CREATOR_SQL}
+        AND ${creatorSearch.matches}
+    `);
+    creatorTotal = Number(rows[0]?.count ?? 0);
+  }
+  const creators: SearchCreator[] = creatorRows.map(
+    ({ matchCount: _matchCount, ...creator }) => creator,
+  );
   const gameTotal = Number(gameCountResult[0]?.count ?? 0);
+
+  return { creators, games, creatorTotal, gameTotal };
+}
+
+async function searchDatabase(query: string, type: SearchType, page: number) {
+  const scopes = getSearchScopes(type);
+  const { creators, games, creatorTotal, gameTotal } = await searchMatches(
+    query,
+    type,
+    page,
+  );
 
   // Fallback: if no creator matches, surface live Twitch search results so
   // users searching for famous streamers we haven't ingested yet still get

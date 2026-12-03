@@ -216,39 +216,135 @@ export function loadGameNameSources(
   return value;
 }
 
+const VARIANTS_TTL_MS = 10 * 60 * 1000;
+/** A scan starts at least this far back, so nearby windows share one. */
+const VARIANTS_MIN_LOOKBACK_DAYS = 10;
+type VariantScan = {
+  /** First day the scan covers, as YYYY-MM-DD. */
+  sinceDay: string;
+  expiresAt: number;
+  /** Normalised name -> every spelling the rollups hold for it. */
+  value: Promise<Map<string, string[]>>;
+};
+const variantScans = new WeakMap<object, VariantScan[]>();
+
 /**
- * The exact spellings the rollups used for these names since `since`.
- * Rollup reads match "gameName" exactly (that's what the indexes are
- * sorted by), and SH changed case on renames: Kick's "counter-strike" is
+ * Every spelling the rollups used since `sinceDay` for the names in the
+ * catalog, by normalised name.
+ *
+ * The match is on the normalised name, which no index holds, so the query
+ * reads every game's rows for the whole window whichever names it is asked
+ * about: 0.3-1.4 s, and 12 s when the rows were not in memory (prod,
+ * 2026-12-03). A game page asked three times per render, once per card. One
+ * read for all catalog names costs the same as one for a single game, so it
+ * is done once per 10 minutes per client and every game is answered from it.
+ */
+function scanCatalogVariants(
+  db: PrismaClient,
+  sources: GameNameSources,
+  sinceDay: string,
+): Promise<Map<string, string[]>> {
+  const keys = [
+    ...new Set(
+      [
+        ...sources.games.map((game) => game.name),
+        ...sources.aliases.map((alias) => alias.name),
+      ].map(normalizePopularGameName),
+    ),
+  ];
+  const key = normalizedGameNameSql(Prisma.sql`"gameName"`);
+  // Naming the platforms lets the (source, platform, date, gameName) index
+  // serve the read. Both of SH's deliveries: the profile files (ShGameDaily)
+  // hold games and spellings the session rollups do not (2026-11-24: "Keep
+  // Digging" on Kick, "Kings League Fantasy" in another case on YouTube).
+  return db
+    .$queryRaw<{ gameName: string; key: string }[]>(
+      Prisma.sql`
+      SELECT DISTINCT "gameName", ${key} AS key
+      FROM "GameDailyRollup"
+      WHERE source = 'streamhatchet'
+        AND platform = ANY(${["twitch", "kick", "yt", "ytg"]}::text[])
+        AND date >= ${sinceDay}::date
+        AND ${key} = ANY(${keys}::text[])
+      UNION
+      SELECT DISTINCT "gameName", ${key} AS key
+      FROM "ShGameDaily"
+      WHERE platform = ANY(${["twitch", "kick", "yt"]}::text[])
+        AND date >= ${sinceDay}::date
+        AND ${key} = ANY(${keys}::text[])
+    `,
+    )
+    .then((rows) => {
+      const byKey = new Map<string, string[]>();
+      for (const row of rows) {
+        byKey.set(row.key, [...(byKey.get(row.key) ?? []), row.gameName]);
+      }
+      return byKey;
+    });
+}
+
+/**
+ * A scan that covers `since`. One that starts earlier serves too: a spelling
+ * only older days used matches no row in the caller's window.
+ */
+function catalogVariantsSince(
+  db: PrismaClient,
+  sources: GameNameSources,
+  since: Date,
+): Promise<Map<string, string[]>> {
+  const now = Date.now();
+  const wanted = since.toISOString().slice(0, 10);
+  const scans = (variantScans.get(db) ?? []).filter(
+    (scan) => scan.expiresAt > now,
+  );
+  const covering = scans.find((scan) => scan.sinceDay <= wanted);
+  if (covering) return covering.value;
+
+  const lookback = new Date(now - VARIANTS_MIN_LOOKBACK_DAYS * 86_400_000)
+    .toISOString()
+    .slice(0, 10);
+  const sinceDay = wanted < lookback ? wanted : lookback;
+  const scan: VariantScan = {
+    sinceDay,
+    expiresAt: now + VARIANTS_TTL_MS,
+    value: scanCatalogVariants(db, sources, sinceDay),
+  };
+  variantScans.set(db, [...scans, scan]);
+  scan.value.catch(() => {
+    variantScans.set(
+      db,
+      (variantScans.get(db) ?? []).filter((other) => other !== scan),
+    );
+  });
+  return scan.value;
+}
+
+/**
+ * The exact spellings the rollups used for these catalog names since
+ * `since`. Rollup reads match "gameName" exactly (that's what the indexes
+ * are sorted by), and SH changed case on renames: Kick's "counter-strike" is
  * "Counter-Strike" now, "bombanana!" is "Bombanana!".
  */
 export async function streamHatchetNameVariants(
   db: PrismaClient,
   names: string[],
   since: Date,
+  sources?: GameNameSources,
 ): Promise<string[]> {
   if (names.length === 0) return [];
-  const keys = [...new Set(names.map(normalizePopularGameName))];
-  // Naming the platforms lets the (source, platform, date, gameName) index
-  // serve the read: ~100 ms for a week, against ~300 ms for a table scan.
-  // Both of SH's deliveries: the profile files (ShGameDaily) hold games and
-  // spellings the session rollups do not (2026-11-24: "Keep Digging" on Kick,
-  // "Kings League Fantasy" in another case on YouTube).
-  const rows = await db.$queryRaw<{ gameName: string }[]>(Prisma.sql`
-    SELECT DISTINCT "gameName"
-    FROM "GameDailyRollup"
-    WHERE source = 'streamhatchet'
-      AND platform = ANY(${["twitch", "kick", "yt", "ytg"]}::text[])
-      AND date >= ${since}::date
-      AND ${normalizedGameNameSql(Prisma.sql`"gameName"`)} = ANY(${keys}::text[])
-    UNION
-    SELECT DISTINCT "gameName"
-    FROM "ShGameDaily"
-    WHERE platform = ANY(${["twitch", "kick", "yt"]}::text[])
-      AND date >= ${since}::date
-      AND ${normalizedGameNameSql(Prisma.sql`"gameName"`)} = ANY(${keys}::text[])
-  `);
-  return [...new Set([...names, ...rows.map((row) => row.gameName)])];
+  const variants = await catalogVariantsSince(
+    db,
+    sources ?? (await loadGameNameSources(db)),
+    since,
+  );
+  return [
+    ...new Set([
+      ...names,
+      ...names.flatMap(
+        (name) => variants.get(normalizePopularGameName(name)) ?? [],
+      ),
+    ]),
+  ];
 }
 
 /**
@@ -266,6 +362,7 @@ export async function streamHatchetNamesForGame(
     db,
     streamHatchetNamesFor(gameId, sources, index),
     since,
+    sources,
   );
   return {
     all: names,

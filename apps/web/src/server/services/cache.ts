@@ -20,6 +20,8 @@ export const CACHE_TTL = {
   GAME_SNAPSHOTS: 300, // 5 minutes
   GAME_LIST: 120, // 2 minutes
   SEARCH_RESULTS: 120, // 2 minutes
+  // How long a search result stays available to serve while it is recomputed.
+  SEARCH_RESULTS_STALE: 21_600, // 6 hours
   TRENDING_LANDING: 600, // 10 minutes
 } as const;
 
