@@ -80,6 +80,29 @@ function insertLists(statement: string) {
 }
 
 describe("upsertStreamSessionFacts", () => {
+  // One-year backfill (2026-12): files imported out of order must not move a
+  // stored stream back to an older day or replace its newer details.
+  it("keeps the newest file's day and details whatever the import order", async () => {
+    const { statements, db } = captureSql();
+    await upsertStreamSessionFacts(db, [fact()]);
+    const sql = statements[0] ?? "";
+
+    expect(sql).toContain(
+      '"partitionDate" = GREATEST("StreamSessionFact"."partitionDate", EXCLUDED."partitionDate")',
+    );
+    for (const column of [
+      "sourceObjectId",
+      "sessionTitle",
+      "rawData",
+      "rowHash",
+    ]) {
+      expect(sql).toContain(
+        `"${column}" = CASE WHEN EXCLUDED."partitionDate" >= "StreamSessionFact"."partitionDate" THEN EXCLUDED."${column}" ELSE "StreamSessionFact"."${column}" END`,
+      );
+    }
+    expect(sql).not.toMatch(/"partitionDate" = EXCLUDED\."partitionDate"/);
+  });
+
   it("gives every column a value", async () => {
     const { statements, db } = captureSql();
     await upsertStreamSessionFacts(db, [fact()]);
