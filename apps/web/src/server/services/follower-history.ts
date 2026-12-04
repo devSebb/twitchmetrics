@@ -1,4 +1,5 @@
 import type { Platform, PrismaClient } from "@twitchmetrics/database";
+import { isWeakFollowerSource } from "./follower-sources";
 
 /**
  * Follower Growth chart: one point per UTC day for a creator on one platform.
@@ -30,21 +31,6 @@ const FILE_PLATFORM: Partial<Record<Platform, string>> = {
   youtube: "yt",
 };
 
-/**
- * Stored points known to lag, per platform, used only for a channel with no
- * other reading: next to good ones they draw a drop and a spike.
- * - Twitch, YouTube: Stream Hatchet's social-profiles export, weeks or months
- *   old (lulu_panzona: export 913, daily file and Twitch 6,311, 2026-12-02).
- * - Kick: the live-channel harvest, which repeated one stale figure until
- *   2026-11-08 (xQc 1,062,037 while the export, Kick's only follower source,
- *   read 1.51M to 1.85M); the export is the good reading there.
- */
-const WEAK_SOURCES: Partial<Record<Platform, Set<string>>> = {
-  twitch: new Set(["streamhatchet_social_profiles"]),
-  youtube: new Set(["streamhatchet_social_profiles"]),
-  kick: new Set(["streamhatchet_live_channels"]),
-};
-
 /** The daily channel file's first day in our database. */
 const FILE_FIRST_DAY = Date.UTC(2026, 7, 21);
 /** How far before the window a reading may be to give the starting count. */
@@ -59,7 +45,7 @@ export type FollowerReading = {
   count: number;
   /**
    * "file" (daily channel file), "snapshot" (other stored reading) or "weak"
-   * (a source known to lag on this platform, see WEAK_SOURCES).
+   * (a source known to lag on this platform, see follower-sources.ts).
    */
   kind: "file" | "snapshot" | "weak";
 };
@@ -294,10 +280,7 @@ async function loadReadings(
       channel,
       at: s.snapshotAt.getTime(),
       count: Number(s.followerCount),
-      kind:
-        typeof source === "string" && WEAK_SOURCES[platform]?.has(source)
-          ? "weak"
-          : "snapshot",
+      kind: isWeakFollowerSource(platform, source) ? "weak" : "snapshot",
     });
   }
   for (const row of fileRows) {

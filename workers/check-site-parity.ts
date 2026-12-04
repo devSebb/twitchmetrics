@@ -31,6 +31,13 @@ const DAY_MS = 24 * 60 * 60 * 1000;
 const JOB_TYPE = "site-parity-check";
 /** A `fail` check that grows by more than this share since the last run fails. */
 const MAX_GROWTH = 0.5;
+/**
+ * Listed creators whose card has no 7-day follower change: 350,206 of 921,578
+ * on 2026-12-04 once growth-rollup read the daily file (743,000 before).
+ * Mostly Twitch creators not live that week and Instagram / TikTok / X ones
+ * whose figure Stream Hatchet did not refresh. 20 % slack over that.
+ */
+const CARDS_WITHOUT_CHANGE_LIMIT = 420_000;
 
 const prisma = new PrismaClient();
 
@@ -198,6 +205,36 @@ const CHECKS: Check[] = [
       ]);
       return top.filter((g) => !known.has(normalize(g.gameName))).length;
     },
+  },
+  {
+    key: "cards_without_change",
+    title: "Creator cards without a 7-day follower change (main platform)",
+    kind: "fail",
+    limit: CARDS_WITHOUT_CHANGE_LIMIT,
+    fix: "workers/growth-rollup.ts did not run (sh-daily-sessions, youtube-subscriber-sweep).",
+    run: () =>
+      count(Prisma.sql`
+        SELECT count(*) AS n
+        FROM "CreatorProfile" p
+        LEFT JOIN "CreatorGrowthRollup" r
+          ON r."creatorProfileId" = p.id AND r.platform = p."primaryPlatform"
+        WHERE p.listed AND p."mergedIntoId" IS NULL AND r."delta7d" IS NULL`),
+  },
+  {
+    key: "youtube_not_checked",
+    title:
+      "Listed YouTube channels the daily YouTube check has not read in 3 days",
+    kind: "fail",
+    limit: 30000,
+    fix: "workers/youtube-subscriber-sweep.ts did not run or ran out of quota.",
+    run: () =>
+      count(Prisma.sql`
+        SELECT count(*) AS n
+        FROM "PlatformAccount" a
+        JOIN "CreatorProfile" c ON c.id = a."creatorProfileId" AND c.listed AND c."mergedIntoId" IS NULL
+        WHERE a.platform = 'youtube' AND a."discoverySource" IS NULL
+          AND a."notFoundCount" < 3
+          AND (a."lastSyncedAt" IS NULL OR a."lastSyncedAt" < now() - interval '3 days')`),
   },
   {
     key: "no_live_metric_row",

@@ -23,12 +23,37 @@ type CreatorCardProps = {
       pct7d: number;
       trendDirection: string;
     } | null;
+    /** ISO time of the last stream; lists that don't send it get the generic text. */
+    lastStreamAt?: string | null;
   };
   /** Compact mode for use in trending lists */
   compact?: boolean;
   appearance?: "noticed";
   selectedPlatform?: Platform | undefined;
 };
+
+const WEEK_MS = 7 * 24 * 60 * 60 * 1000;
+
+/**
+ * Why a card has no 7-day follower change. Twitch follower counts are read on
+ * the days a channel streams (Stream Hatchet's daily file), so a Twitch
+ * creator who did not stream this week has no new reading: say that, not
+ * "Not enough history".
+ */
+export function noChangeLabel(
+  platform: Platform,
+  lastStreamAt: string | null | undefined,
+  now: number = Date.now(),
+): string {
+  if (
+    platform === "twitch" &&
+    lastStreamAt !== undefined &&
+    (lastStreamAt === null || now - Date.parse(lastStreamAt) > WEEK_MS)
+  ) {
+    return "Not live this week";
+  }
+  return "Not enough history";
+}
 
 export function TrendIndicator({ delta, pct }: { delta: string; pct: number }) {
   // Direction is derived from the actual delta so a follower loss can never
@@ -122,7 +147,12 @@ export function CreatorCard({
             pct={creator.growthRollup.pct7d}
           />
         ) : (
-          <span className="text-xs text-n-slate">Not enough history</span>
+          <span className="text-xs text-n-slate">
+            {noChangeLabel(
+              selectedPlatform ?? creator.primaryPlatform,
+              creator.lastStreamAt,
+            )}
+          </span>
         )}
       </div>
     </Link>

@@ -80,6 +80,8 @@ export type CreatorListItem = {
     pct7d: number;
     trendDirection: string;
   } | null;
+  /** ISO time of the last stream, for "Not live this week" on the card. */
+  lastStreamAt: string | null;
   airTimeSeconds?: number | null;
   avgAirTimeSeconds?: number | null;
   peakViewers?: number | null;
@@ -459,6 +461,7 @@ async function queryPublicCreators(
       totalFollowers: true,
       state: true,
       snapshotTier: true,
+      lastStreamAt: true,
       platformAccounts: {
         select: {
           platform: true,
@@ -523,6 +526,7 @@ async function queryPublicCreators(
         displayFollowers: displayFollowers.toString(),
         state: creator.state,
         snapshotTier: creator.snapshotTier,
+        lastStreamAt: creator.lastStreamAt?.toISOString() ?? null,
         platformAccounts: creator.platformAccounts.map((account) => ({
           platform: account.platform,
           platformUsername: account.platformUsername,

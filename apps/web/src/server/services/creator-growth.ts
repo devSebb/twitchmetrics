@@ -252,3 +252,95 @@ export async function recomputeCreatorGrowthRollups(
 
   return updated;
 }
+
+// ─── Card follower change from every reading we have ─────────────────────────
+
+/**
+ * One follower reading of an account for the card's follower change:
+ * "file" = Stream Hatchet's daily channel file (Twitch, YouTube, stream days),
+ * "snapshot" = a stored point, "weak" = a stored point from a source that
+ * lags on this platform (follower-sources.ts), "now" = the account's current
+ * count at its last check (lastSyncedAt).
+ */
+export type GrowthReading = {
+  at: number;
+  count: number;
+  kind: "file" | "snapshot" | "weak" | "now";
+};
+
+/**
+ * Platforms whose stored points are written on every change and whose last
+ * check confirms the count since: the daily YouTube API check, and Kick's
+ * weekly export refresh. Between two readings the count held.
+ */
+const HOLD_PLATFORMS = new Set(["youtube", "kick"]);
+/**
+ * Twitch is read only on days a channel streams (the daily file). A reading
+ * stands for the days after it for this long; a longer gap is unknown.
+ */
+const TWITCH_HOLD_DAYS = 8;
+/** The days back from the newest reading computeGrowthFromSnapshots asks for. */
+const GROWTH_OFFSETS_DAYS = [0, 1, 7, 14, 30];
+
+/**
+ * The points computeGrowthFromSnapshots reads (newest first), built from
+ * every reading of one account.
+ *
+ * WHY. Points were stored only when a count changed, so a YouTube count that
+ * held for two weeks had no point "7 days ago" and the card said "Not enough
+ * history" though the daily check had confirmed it every day: 81 % of listed
+ * creators' cards on 2026-12-04 (Twitch 422,575 of 477,742). Here a count
+ * holds from one reading to the next where we know it did (YouTube, Kick),
+ * Twitch reads come from the daily file, lagging sources only fill in for a
+ * channel with nothing else, and Instagram / TikTok / X keep their real
+ * points only: Stream Hatchet's export often repeats months-old figures there,
+ * and holding them would print a made-up "+0".
+ */
+export function growthPointsFromReadings(
+  platform: string,
+  readings: GrowthReading[],
+): SnapshotPoint[] {
+  const hasStrong = readings.some((r) => r.kind !== "weak");
+  // One reading per UTC day: the daily file's, else the day's latest.
+  const byDay = new Map<number, GrowthReading>();
+  for (const r of readings) {
+    if (r.kind === "weak" && hasStrong) continue;
+    const day = Math.floor(r.at / DAY_MS);
+    const current = byDay.get(day);
+    if (
+      !current ||
+      (r.kind === "file" && current.kind !== "file") ||
+      ((r.kind === "file") === (current.kind === "file") && r.at >= current.at)
+    ) {
+      byDay.set(day, r);
+    }
+  }
+  const sorted = [...byDay.values()].sort((a, b) => a.at - b.at);
+  if (sorted.length === 0) return [];
+  const toPoint = (at: number, count: number): SnapshotPoint => ({
+    snapshotAt: new Date(at),
+    followerCount: BigInt(Math.round(count)),
+  });
+
+  const hold = HOLD_PLATFORMS.has(platform);
+  if (!hold && platform !== "twitch") {
+    return sorted.reverse().map((r) => toPoint(r.at, r.count));
+  }
+
+  const anchor = sorted.at(-1)!.at;
+  const first = sorted[0]!.at;
+  const points: SnapshotPoint[] = [];
+  for (const back of GROWTH_OFFSETS_DAYS) {
+    const at = anchor - back * DAY_MS;
+    if (at < first) break;
+    let reading: GrowthReading | undefined;
+    for (const r of sorted) {
+      if (r.at <= at) reading = r;
+      else break;
+    }
+    if (!reading) break;
+    if (!hold && at - reading.at > TWITCH_HOLD_DAYS * DAY_MS) continue;
+    points.push(toPoint(at, reading.count));
+  }
+  return points;
+}

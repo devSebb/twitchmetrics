@@ -60,3 +60,11 @@ jobs:
         run: |
           npx tsx --tsconfig apps/web/tsconfig.json workers/youtube-subscriber-sweep.ts \
             --time-budget-min 60 $MODE_FLAGS
+
+      # The 7-day follower change on creator cards, with today's YouTube
+      # counts: the daily job's own pass runs at ~07:30, before this check.
+      - name: Follower change for every creator
+        if: ${{ !inputs.dry_run && !cancelled() }}
+        env:
+          NODE_OPTIONS: --max-old-space-size=6144
+        run: npx tsx workers/growth-rollup.ts --write

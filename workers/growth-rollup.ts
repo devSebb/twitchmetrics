@@ -18,11 +18,16 @@
  *   - No reading in the look-back → no row written, an existing row is left
  *   - Missing comparison reading within tolerance → delta/pct = null (unknown)
  *
- * HOW. One read of the last LOOKBACK_DAYS of readings, a day at a time (the
- * table is indexed by time; about 2 million readings in the window), folded
- * in memory to one series per account, then batched upserts. A row is only
- * written when it would change. Rows whose figures are all unknown are not
- * created, only updated where a row already exists.
+ * HOW. One read of the last LOOKBACK_DAYS, a day at a time: the stored points
+ * (MetricSnapshot, about 2 million), Stream Hatchet's daily channel file for
+ * Twitch and YouTube (ShChannelDaily, about 10 million), and every account's
+ * current count at its last check. growthPointsFromReadings (creator-growth.ts)
+ * turns each account's readings into the points the delta math reads: a count
+ * holds between readings where we know it did. Until 2026-12-04 only stored
+ * points were read, and as those are written on a change only, 81 % of listed
+ * creators' cards said "Not enough history". Then batched upserts; a row is
+ * only written when it would change. Rows whose figures are all unknown are
+ * not created, only updated where a row already exists.
  *
  * Usage:
  *   tsx workers/growth-rollup.ts              # dry run: computes, prints counts
@@ -32,9 +37,12 @@
 import { Prisma, PrismaClient } from "@prisma/client";
 import {
   computeGrowthFromSnapshots,
+  growthPointsFromReadings,
+  type GrowthReading,
   type GrowthRollupData,
   type SnapshotPoint,
 } from "../apps/web/src/server/services/creator-growth";
+import { isWeakFollowerSource } from "../apps/web/src/server/services/follower-sources";
 
 const args = process.argv.slice(2);
 const WRITE = args.includes("--write");
@@ -51,11 +59,32 @@ function log(message: string, data?: unknown) {
   console.log(data === undefined ? line : `${line} ${JSON.stringify(data)}`);
 }
 
+/** A dropped connection is retried (2026-12-04: one closed mid-load). */
+function isRetryableDbError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error);
+  return /Server has closed the connection|Can't reach database server|Timed out fetching a new connection|connection pool|ECONNRESET|Response from the Engine was empty/i.test(
+    message,
+  );
+}
+
+async function withRetry<T>(fn: () => Promise<T>): Promise<T> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await fn();
+    } catch (error) {
+      if (!isRetryableDbError(error) || attempt > 5) throw error;
+      log("retrying after a dropped connection", { attempt });
+      await new Promise((resolve) => setTimeout(resolve, 2000 * attempt));
+    }
+  }
+}
+
 type ReadingRow = {
   creatorProfileId: string;
   platform: string;
   snapshotAt: Date;
   followerCount: bigint;
+  source: string | null;
 };
 
 type ExistingRow = {
@@ -67,34 +96,135 @@ type ExistingRow = {
   delta30d: bigint | null;
 };
 
-/** Every account's readings in the look-back, newest first. */
+const KIND_CODE = { file: 0, snapshot: 1, weak: 2, now: 3 } as const;
+const KIND_OF = ["file", "snapshot", "weak", "now"] as const;
+/** Daily-file platform codes that carry followers, by our platform. */
+const FILE_PLATFORM: Record<string, string> = {
+  twitch: "twitch",
+  youtube: "yt",
+};
+
+/**
+ * Every account's readings in the look-back, as flat [at, count, kind]
+ * triples per `${creatorProfileId}:${platform}` (compact: ~12 million).
+ */
 async function loadSeries(now: Date): Promise<Map<string, SnapshotPoint[]>> {
-  const series = new Map<string, SnapshotPoint[]>();
-  let readings = 0;
+  const raw = new Map<string, number[]>();
+  const add = (key: string, at: number, count: number, kind: number) => {
+    const list = raw.get(key);
+    if (list) list.push(at, count, kind);
+    else raw.set(key, [at, count, kind]);
+  };
+  const since = now.getTime() - LOOKBACK_DAYS * DAY_MS;
+
+  // Accounts: their current count at the last check, and which key a
+  // daily-file channel belongs to.
+  const fileKey = new Map<string, string>();
+  let cursor: string | null = null;
+  let accounts = 0;
+  for (;;) {
+    const rows: {
+      id: string;
+      creatorProfileId: string;
+      platform: string;
+      platformUserId: string;
+      followerCount: bigint | null;
+      lastSyncedAt: Date | null;
+    }[] = await withRetry(() =>
+      prisma.$queryRaw(Prisma.sql`
+      SELECT id::text AS id, "creatorProfileId"::text AS "creatorProfileId",
+             platform::text AS platform, "platformUserId", "followerCount",
+             "lastSyncedAt"
+      FROM "PlatformAccount"
+      ${cursor ? Prisma.sql`WHERE id > ${cursor}::uuid` : Prisma.empty}
+      ORDER BY id LIMIT 50000`),
+    );
+    if (rows.length === 0) break;
+    for (const a of rows) {
+      const key = `${a.creatorProfileId}:${a.platform}`;
+      const filePlatform = FILE_PLATFORM[a.platform];
+      if (filePlatform) fileKey.set(`${filePlatform}:${a.platformUserId}`, key);
+      const count = a.followerCount == null ? null : Number(a.followerCount);
+      // Kick's 0 is "no reach in the export", not a count.
+      if (count == null || (a.platform === "kick" && count === 0)) continue;
+      const at = a.lastSyncedAt?.getTime();
+      if (at == null || at < since || at > now.getTime()) continue;
+      add(key, at, count, KIND_CODE.now);
+    }
+    accounts += rows.length;
+    cursor = rows[rows.length - 1]!.id;
+  }
+
+  let stored = 0;
+  let fileReadings = 0;
   for (let back = 0; back < LOOKBACK_DAYS; back += 1) {
-    // Newest day first, so each series is filled newest first.
     const end = new Date(now.getTime() - back * DAY_MS);
     const start = new Date(end.getTime() - DAY_MS);
-    const rows = await prisma.$queryRaw<ReadingRow[]>(Prisma.sql`
+    const rows = await withRetry(() =>
+      prisma.$queryRaw<ReadingRow[]>(Prisma.sql`
       SELECT "creatorProfileId", platform::text AS platform, "snapshotAt",
-             "followerCount"
+             "followerCount", "extendedMetrics"->>'SOURCE' AS source
       FROM "MetricSnapshot"
       WHERE "snapshotAt" >= ${start} AND "snapshotAt" < ${end}
-        AND "followerCount" IS NOT NULL
-      ORDER BY "snapshotAt" DESC`);
+        AND "followerCount" IS NOT NULL`),
+    );
     for (const row of rows) {
-      const key = `${row.creatorProfileId}:${row.platform}`;
-      const points = series.get(key);
-      const point = {
-        snapshotAt: row.snapshotAt,
-        followerCount: row.followerCount,
-      };
-      if (points) points.push(point);
-      else series.set(key, [point]);
+      add(
+        `${row.creatorProfileId}:${row.platform}`,
+        row.snapshotAt.getTime(),
+        Number(row.followerCount),
+        isWeakFollowerSource(row.platform, row.source)
+          ? KIND_CODE.weak
+          : KIND_CODE.snapshot,
+      );
     }
-    readings += rows.length;
+    stored += rows.length;
+
+    // The daily file, one UTC day (named: the index is platform, date, channel).
+    const day = new Date(Math.floor(start.getTime() / DAY_MS) * DAY_MS);
+    const fileRows = await withRetry(() =>
+      prisma.$queryRaw<
+        { platform: string; platformUserId: string; followers: bigint }[]
+      >(Prisma.sql`
+      SELECT platform, "platformUserId", followers
+      FROM "ShChannelDaily"
+      WHERE platform IN ('twitch', 'yt') AND date = ${day}::date
+        AND followers IS NOT NULL AND followers > 0`),
+    );
+    for (const row of fileRows) {
+      const key = fileKey.get(`${row.platform}:${row.platformUserId}`);
+      if (!key) continue;
+      // The day's reading, placed at its end.
+      add(
+        key,
+        day.getTime() + DAY_MS - 1,
+        Number(row.followers),
+        KIND_CODE.file,
+      );
+      fileReadings += 1;
+    }
   }
-  log("readings loaded", { readings, accounts: series.size });
+  log("readings loaded", {
+    accounts,
+    storedPoints: stored,
+    fileReadings,
+    series: raw.size,
+  });
+
+  const series = new Map<string, SnapshotPoint[]>();
+  for (const [key, flat] of raw) {
+    const readings: GrowthReading[] = [];
+    for (let i = 0; i < flat.length; i += 3) {
+      readings.push({
+        at: flat[i]!,
+        count: flat[i + 1]!,
+        kind: KIND_OF[flat[i + 2]!]!,
+      });
+    }
+    const platform = key.slice(key.indexOf(":") + 1);
+    const points = growthPointsFromReadings(platform, readings);
+    if (points.length > 0) series.set(key, points);
+  }
   return series;
 }
 
@@ -116,10 +246,12 @@ function sameFigures(rollup: GrowthRollupData, row: ExistingRow): boolean {
 }
 
 async function loadExisting(): Promise<Map<string, ExistingRow>> {
-  const rows = await prisma.$queryRaw<ExistingRow[]>(Prisma.sql`
+  const rows = await withRetry(() =>
+    prisma.$queryRaw<ExistingRow[]>(Prisma.sql`
     SELECT "creatorProfileId", platform::text AS platform, "followerCount",
            "delta1d", "delta7d", "delta30d"
-    FROM "CreatorGrowthRollup"`);
+    FROM "CreatorGrowthRollup"`),
+  );
   return new Map(
     rows.map((row) => [`${row.creatorProfileId}:${row.platform}`, row]),
   );
@@ -225,7 +357,7 @@ async function main() {
     return;
   }
   for (let i = 0; i < writes.length; i += WRITE_BATCH) {
-    await writeBatch(writes.slice(i, i + WRITE_BATCH));
+    await withRetry(() => writeBatch(writes.slice(i, i + WRITE_BATCH)));
     if ((i / WRITE_BATCH) % 50 === 0) {
       log("writing", {
         done: Math.min(i + WRITE_BATCH, writes.length),

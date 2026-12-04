@@ -181,8 +181,12 @@ jobs:
       # the ~42,000 creators polled through the platform APIs had one and every
       # other card read "Not enough history". Under a minute; also runs right
       # after the weekly follower imports (sh-follower-freshness.yml).
+      # Reads the daily file and every account's last check too (2026-12-04:
+      # cards with a figure 19 % -> most), about 15 million readings: ~3.3 GB.
       - name: Follower change for every creator
         if: ${{ !cancelled() }}
+        env:
+          NODE_OPTIONS: --max-old-space-size=6144
         run: npx tsx workers/growth-rollup.ts --write
 
       - name: Health check

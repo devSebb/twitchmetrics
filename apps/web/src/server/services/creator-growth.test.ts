@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
   computeGrowthFromSnapshots,
+  growthPointsFromReadings,
+  type GrowthReading,
   determineAcceleration,
   determineTrend,
   findClosestSnapshot,
@@ -145,5 +147,90 @@ describe("computeGrowthFromSnapshots, account read once a week", () => {
     expect(rollup.followerCount).toBe(1100n);
     expect(rollup.delta7d).toBeNull();
     expect(rollup.trendDirection).toBe("FLAT");
+  });
+});
+
+describe("growthPointsFromReadings", () => {
+  const at = (iso: string) => Date.parse(iso);
+  const now = new Date("2026-12-04T12:00:00Z");
+  const growth = (platform: string, readings: GrowthReading[]) =>
+    computeGrowthFromSnapshots(
+      growthPointsFromReadings(platform, readings),
+      now,
+    );
+
+  it("gives a YouTube count that held for weeks a 7-day change of 0", () => {
+    // One stored change a month ago; the daily check confirmed it today.
+    const result = growth("youtube", [
+      { at: at("2026-11-02T11:30:00Z"), count: 41_000_000, kind: "snapshot" },
+      { at: at("2026-12-04T11:30:00Z"), count: 41_000_000, kind: "now" },
+    ]);
+    expect(result?.delta7d).toBe(0n);
+    expect(result?.delta30d).toBe(0n);
+  });
+
+  it("measures a YouTube change against the count held 7 days before", () => {
+    const result = growth("youtube", [
+      { at: at("2026-11-20T11:30:00Z"), count: 950_000, kind: "snapshot" },
+      { at: at("2026-12-01T11:30:00Z"), count: 954_000, kind: "snapshot" },
+      { at: at("2026-12-04T11:30:00Z"), count: 954_000, kind: "now" },
+    ]);
+    expect(result?.delta7d).toBe(4_000n);
+  });
+
+  it("reads Twitch from the daily file on stream days", () => {
+    const file = (iso: string, count: number): GrowthReading => ({
+      at: at(`${iso}T23:59:59.999Z`),
+      count,
+      kind: "file",
+    });
+    const result = growth("twitch", [
+      file("2026-11-24", 6_100),
+      file("2026-11-27", 6_200),
+      file("2026-12-03", 6_311),
+    ]);
+    // 7 days before Dec 3 is Nov 26: the Nov 24 reading, 2 days earlier.
+    expect(result?.delta7d).toBe(211n);
+  });
+
+  it("leaves Twitch unknown when the channel was not read for over 8 days", () => {
+    const result = growth("twitch", [
+      { at: at("2026-11-10T23:59:59Z"), count: 5_000, kind: "file" },
+      { at: at("2026-12-03T23:59:59Z"), count: 5_400, kind: "file" },
+    ]);
+    expect(result?.delta7d).toBeNull();
+  });
+
+  it("drops a lagging source when there are good readings", () => {
+    // lulu_panzona: the export's 913 next to the daily file's 6,311.
+    const result = growth("twitch", [
+      { at: at("2026-11-26T23:59:59Z"), count: 6_250, kind: "file" },
+      { at: at("2026-11-30T00:00:00Z"), count: 913, kind: "weak" },
+      { at: at("2026-12-03T23:59:59Z"), count: 6_311, kind: "file" },
+    ]);
+    expect(result?.delta7d).toBe(61n);
+  });
+
+  it("keeps only real changes on Instagram, TikTok and X", () => {
+    // A figure Stream Hatchet repeated for a month is not a "+0".
+    const result = growth("instagram", [
+      { at: at("2026-11-02T00:00:00Z"), count: 3_446_014, kind: "snapshot" },
+      { at: at("2026-12-01T12:00:00Z"), count: 3_446_014, kind: "now" },
+    ]);
+    expect(result?.delta7d).toBeNull();
+  });
+
+  it("returns nothing without readings", () => {
+    expect(growthPointsFromReadings("youtube", [])).toEqual([]);
+  });
+
+  it("covers a week before the first reading as unknown", () => {
+    const result = growth("kick", [
+      { at: at("2026-12-01T00:00:00Z"), count: 100, kind: "snapshot" },
+      { at: at("2026-12-04T00:00:00Z"), count: 120, kind: "now" },
+    ]);
+    expect(result?.delta7d).toBeNull();
+    // The 100 held until the next reading, so the day before was 100.
+    expect(result?.delta1d).toBe(20n);
   });
 });
