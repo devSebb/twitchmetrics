@@ -9,6 +9,14 @@ export const CREATOR_STAT_PERIOD_DAYS: Record<CreatorStatPeriod, number> = {
   "1y": 365,
 };
 
+/**
+ * First day of our streaming history (CreatorDailyRollup starts 2026-04-08).
+ * A period that starts earlier (1Y, until the one-year backfill) covers only
+ * the days from here, and its tiles say so ("since Apr 8, 2026") instead of
+ * claiming the whole period. Move it back when older history is imported.
+ */
+export const STREAMING_HISTORY_START = "2026-04-08T00:00:00.000Z";
+
 /** The period the Stats Row opens on when nothing better applies. */
 export const DEFAULT_STAT_PERIOD: CreatorStatPeriod = "30d";
 

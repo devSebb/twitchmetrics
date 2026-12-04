@@ -53,9 +53,9 @@ export const CREATOR_STATS_INFO = {
   },
   newFollowers: {
     title: "New Followers",
-    body: "Change in followers between a reading at the start of the period and one at its end, added up across platforms. Shows “—” when we don't have a recent enough reading at both ends to measure it.",
+    body: "Followers gained on Twitch over the period, like Stream Hatchet's New Followers (Twitch only). For a creator without Twitch, YouTube subscribers gained. Shows “—” when the creator has neither, or we have no reading from before the period.",
     source:
-      "Platform APIs (Twitch, YouTube) and Stream Hatchet follower counts",
+      "Stream Hatchet's daily channel file (Twitch, YouTube) and the YouTube API",
   },
 } satisfies Record<string, MetricInfo>;
 

@@ -15,9 +15,7 @@ import {
   daysBeforeRecent,
   RECENT_LIVE_DAYS,
   withRecentLiveTotals,
-  computeFollowerGain,
   extractSnapshotViewerStats,
-  FOLLOWER_VERIFY_TOLERANCE_DAYS,
   type ShRollupTotals,
   type VodAirtime,
 } from "@/server/services/streaming-stats";
@@ -37,7 +35,10 @@ import {
   streamHatchetRollupIdentityWhere,
 } from "@/server/services/streamhatchet-identity";
 import { getViewerHistory } from "@/server/services/viewer-history";
-import { getFollowerGrowth } from "@/server/services/follower-history";
+import {
+  getFollowerGrowth,
+  getNewFollowers,
+} from "@/server/services/follower-history";
 import { getStoredTopClips } from "@/server/services/creator-clips";
 
 type StreamSession = {
@@ -513,31 +514,22 @@ export const snapshotRouter = router({
         snapshotViewer.platforms,
       );
 
-      // Followers gain, only where a reading sits near both window edges
-      // (computeFollowerGain). The start reading comes from just before the
-      // window, so fetch the tolerance span ahead of it too.
-      const baselineSnapshots = await ctx.prisma.metricSnapshot.findMany({
-        where: {
-          creatorProfileId: input.creatorProfileId,
-          snapshotAt: {
-            gte: new Date(
-              since.getTime() - FOLLOWER_VERIFY_TOLERANCE_DAYS * 86_400_000,
-            ),
-            lt: since,
-          },
-          followerCount: { not: null },
-        },
-        select: { platform: true, snapshotAt: true, followerCount: true },
-      });
-      // 6M / 1Y may fall back to a labelled "since <date>" gain: most
-      // tracking is younger than those windows.
-      const {
-        gain: followersGain,
-        platforms: platformsWithFollowerData,
-        since: followersSince,
-      } = computeFollowerGain([...baselineSnapshots, ...snapshots], window, {
+      // New Followers: Twitch only like BI, YouTube for creators without
+      // Twitch, from the Follower Growth chart's readings
+      // (follower-history.ts). 6M / 1Y may fall back to a labelled
+      // "since <date>" gain: most tracking is younger than those windows.
+      const newFollowers = await getNewFollowers(ctx.prisma, {
+        creatorProfileId: input.creatorProfileId,
+        start: window.start,
+        end: window.end,
         partial: days >= 180,
       });
+      const followersGain = newFollowers.gain;
+      const platformsWithFollowerData: Platform[] =
+        newFollowers.gain != null && newFollowers.platform
+          ? [newFollowers.platform]
+          : [];
+      const followersSince = newFollowers.since;
 
       // Airtime from Twitch Videos API
       let airTimeSeconds: number | null = null;

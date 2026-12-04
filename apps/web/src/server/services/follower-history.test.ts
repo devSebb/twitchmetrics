@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   buildDailyFollowerSeries,
+  followerGain,
   type FollowerReading,
 } from "./follower-history";
 
@@ -216,5 +217,74 @@ describe("buildDailyFollowerSeries", () => {
 
   it("returns nothing when there is no reading at all", () => {
     expect(series([], "2026-12-01", "2026-12-02")).toEqual([]);
+  });
+});
+
+describe("followerGain", () => {
+  const file = (
+    channel: string,
+    iso: string,
+    count: number,
+  ): FollowerReading => ({
+    channel,
+    at: d(iso) + DAY - 1,
+    count,
+    kind: "file",
+  });
+  const start = d("2026-11-03");
+  const end = d("2026-12-03");
+
+  it("is the last reading in the period minus the last one before it", () => {
+    expect(
+      followerGain(
+        [
+          file("a", "2026-10-20", 1_000),
+          file("a", "2026-11-02", 1_100),
+          file("a", "2026-11-15", 1_250),
+          file("a", "2026-12-02", 1_400),
+          file("a", "2026-12-03", 9_999), // after the period
+        ],
+        start,
+        end,
+        false,
+      ),
+    ).toEqual({ gain: 300, since: null });
+  });
+
+  it("adds the channels on merged duplicates", () => {
+    expect(
+      followerGain(
+        [
+          file("main", "2026-11-01", 100),
+          file("main", "2026-12-01", 160),
+          file("247", "2026-10-30", 50),
+          file("247", "2026-11-20", 55),
+        ],
+        start,
+        end,
+        false,
+      ).gain,
+    ).toBe(65);
+  });
+
+  it("is unknown without a reading before the period, unless partial", () => {
+    const readings = [
+      file("a", "2026-11-10", 500),
+      file("a", "2026-11-30", 580),
+    ];
+    expect(followerGain(readings, start, end, false)).toEqual({
+      gain: null,
+      since: null,
+    });
+    expect(followerGain(readings, start, end, true)).toEqual({
+      gain: 80,
+      since: new Date(d("2026-11-10")),
+    });
+  });
+
+  it("is 0 for a channel that did not stream in the period", () => {
+    expect(
+      followerGain([file("a", "2026-10-01", 700)], start, end, false).gain,
+    ).toBe(0);
   });
 });

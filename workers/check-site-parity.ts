@@ -1,0 +1,347 @@
+/**
+ * Nightly check of what the site shows against Stream Hatchet's own data.
+ *
+ * WHY. Until 2026-12 every difference with Stream Hatchet BI was found by a
+ * person opening pages (Codie Sanchez's missing Instagram, Twitch follower
+ * counts months old on 144,527 channels, 45 big games without a page). This
+ * runs the same queries as the hand check of 2026-12-03 every night, for
+ * every listed creator, and goes red when something is wrong or got worse.
+ *
+ * WHAT. Each check counts the creators (or games) where the site disagrees
+ * with the Stream Hatchet data it should equal. A check marked `fail` turns
+ * the run red over its limit; `watch` checks are only reported. Every run is
+ * stored as an IngestionRun (jobType site-parity-check) so the report shows
+ * the change since the previous night, and a `fail` check that rose by more
+ * than half also turns the run red.
+ *
+ * Read-only apart from that one IngestionRun row. Exits 1 on a failure, so
+ * the workflow goes red and GitHub emails. The report goes to stdout and to
+ * the GitHub job summary.
+ *
+ * Usage: npx tsx --env-file=apps/web/.env.local workers/check-site-parity.ts
+ */
+import { appendFileSync } from "node:fs";
+import { Prisma, PrismaClient } from "@prisma/client";
+import {
+  STREAMHATCHET_GAME_NAME_OVERRIDES,
+  YOUTUBE_VIDEO_CATEGORIES,
+} from "../apps/web/src/server/services/streamhatchet/game-names";
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+const JOB_TYPE = "site-parity-check";
+/** A `fail` check that grows by more than this share since the last run fails. */
+const MAX_GROWTH = 0.5;
+
+const prisma = new PrismaClient();
+
+type Check = {
+  key: string;
+  title: string;
+  kind: "fail" | "watch";
+  /** Most allowed for a `fail` check. */
+  limit?: number;
+  /** What to do when it fails. */
+  fix: string;
+  run: (ctx: Ctx) => Promise<number>;
+};
+
+type Ctx = {
+  /** Newest day in the daily channel file. */
+  newestDay: Date;
+  /** The 7 / 14 / 30 days ending on it, as ISO dates. */
+  last7: string[];
+  last14: string[];
+  last30: string[];
+};
+
+const count = async (sql: Prisma.Sql): Promise<number> => {
+  const rows = await prisma.$queryRaw<{ n: bigint | number }[]>(sql);
+  return Number(rows[0]?.n ?? 0);
+};
+
+const normalize = (value: string) =>
+  value.normalize("NFKC").trim().replace(/\s+/g, " ").toLowerCase();
+
+const CHECKS: Check[] = [
+  {
+    key: "files_fresh",
+    title: "Days since the newest daily channel file / 7-30-90 file",
+    kind: "fail",
+    limit: 2,
+    fix: "An import did not run: see sh-daily-sessions / sh-live-metrics.",
+    run: async () => {
+      const rows = await prisma.$queryRaw<
+        { chd: Date | null; lm: Date | null }[]
+      >`
+        SELECT (SELECT max(date) FROM "ShChannelDaily" WHERE platform = 'twitch' AND date >= (now() - interval '10 days')::date) AS chd,
+               (SELECT max(date) FROM "ShLiveMetric" WHERE date >= (now() - interval '10 days')::date) AS lm`;
+      const today = Math.floor(Date.now() / DAY_MS) * DAY_MS;
+      const age = (d: Date | null | undefined) =>
+        d ? Math.round((today - d.getTime()) / DAY_MS) : 99;
+      return Math.max(age(rows[0]?.chd), age(rows[0]?.lm));
+    },
+  },
+  {
+    key: "twitch_count_off",
+    title: "Twitch follower count more than 5 % off the daily file",
+    kind: "fail",
+    limit: 1000,
+    fix: "workers/sh-twitch-followers.ts did not run or was overwritten.",
+    run: ({ last7 }) =>
+      count(Prisma.sql`
+        WITH d AS (
+          SELECT DISTINCT ON ("platformUserId") "platformUserId", followers
+          FROM "ShChannelDaily"
+          WHERE platform = 'twitch' AND date = ANY(${last7}::date[])
+            AND followers IS NOT NULL AND followers > 0
+          ORDER BY "platformUserId", date DESC)
+        SELECT count(*) AS n
+        FROM "PlatformAccount" a
+        JOIN "CreatorProfile" c ON c.id = a."creatorProfileId" AND c.listed AND c."mergedIntoId" IS NULL
+        JOIN d ON d."platformUserId" = a."platformUserId"
+        WHERE a.platform = 'twitch'
+          AND abs(coalesce(a."followerCount", 0) - d.followers) > 0.05 * d.followers`),
+  },
+  {
+    key: "header_total_mismatch",
+    title: "Header total not equal to the sum of the profile's accounts",
+    kind: "fail",
+    limit: 200,
+    fix: "recomputeCreatorAggregatesMany for those profiles; find the writer that skipped it.",
+    run: () =>
+      count(Prisma.sql`
+        SELECT count(*) AS n FROM (
+          SELECT c.id
+          FROM "CreatorProfile" c LEFT JOIN "PlatformAccount" a ON a."creatorProfileId" = c.id
+          WHERE c.listed AND c."mergedIntoId" IS NULL
+          GROUP BY c.id, c."totalFollowers"
+          HAVING c."totalFollowers" <> coalesce(sum(coalesce(a."followerCount", 0) + coalesce(a."otherChannelsFollowerCount", 0)), 0)
+        ) x`),
+  },
+  {
+    key: "last_streamed_behind",
+    title:
+      '"Last streamed" more than a day behind the daily file (live in 14 days)',
+    kind: "fail",
+    limit: 500,
+    fix: "The 'Last streamed and main game' step of sh-daily-sessions failed.",
+    run: ({ last14 }) =>
+      count(Prisma.sql`
+        WITH acc AS (
+          SELECT coalesce(c."mergedIntoId", c.id) AS pid, a.platform, a."platformUserId"
+          FROM "PlatformAccount" a JOIN "CreatorProfile" c ON c.id = a."creatorProfileId"
+          WHERE a.platform IN ('twitch', 'youtube', 'kick')),
+        act AS (
+          SELECT acc.pid, max(d.date) AS last_live
+          FROM "ShChannelDaily" d
+          JOIN acc ON acc."platformUserId" = d."platformUserId"
+            AND d.platform = (CASE acc.platform WHEN 'youtube' THEN 'yt' ELSE acc.platform::text END)
+          WHERE d.date = ANY(${last14}::date[]) AND d."airtimeMinutes" > 0
+          GROUP BY acc.pid)
+        SELECT count(*) AS n
+        FROM act JOIN "CreatorProfile" p ON p.id = act.pid AND p.listed AND p."mergedIntoId" IS NULL
+        WHERE p."lastStreamAt" IS NULL OR p."lastStreamAt"::date < act.last_live - 1`),
+  },
+  {
+    key: "merged_listed",
+    title: "Merged duplicate profiles still listed",
+    kind: "fail",
+    limit: 0,
+    fix: "Unlist them (repair-creator-visibility).",
+    run: () =>
+      count(
+        Prisma.sql`SELECT count(*) AS n FROM "CreatorProfile" WHERE listed AND "mergedIntoId" IS NOT NULL`,
+      ),
+  },
+  {
+    key: "split_contacts",
+    title: "Stream Hatchet contacts split over 2+ listed profiles",
+    kind: "fail",
+    limit: 200,
+    fix: "Contact merge for those contacts (streamhatchet-ingest-social-profiles --contact-ids).",
+    run: () =>
+      count(Prisma.sql`
+        WITH ch AS (
+          SELECT m."contactId", coalesce(c."mergedIntoId", c.id) AS pid
+          FROM "ShLiveMetric" m JOIN "CreatorProfile" c ON c.id = m."creatorProfileId"
+          WHERE m.date = (SELECT max(date) FROM "ShLiveMetric" WHERE date >= (now() - interval '10 days')::date)
+            AND m.level = 'channel')
+        SELECT count(*) AS n FROM (
+          SELECT ch."contactId"
+          FROM ch JOIN "CreatorProfile" p ON p.id = ch.pid AND p.listed AND p."mergedIntoId" IS NULL
+          GROUP BY ch."contactId" HAVING count(DISTINCT ch.pid) > 1
+        ) x`),
+  },
+  {
+    key: "game_pages_missing",
+    title: "Stream Hatchet top-300 games (30 days) with no game page",
+    kind: "fail",
+    limit: 5,
+    fix: "workers/create-sh-game-pages.ts --write (dry run first).",
+    run: async ({ last30 }) => {
+      const top = await prisma.$queryRaw<{ gameName: string }[]>`
+        SELECT "gameName" FROM "ShGameDaily"
+        WHERE date = ANY(${last30}::date[]) AND "gameName" <> ''
+        GROUP BY "gameName" ORDER BY sum("minutesWatched") DESC LIMIT 300`;
+      const [games, mappings] = await Promise.all([
+        prisma.game.findMany({ select: { name: true } }),
+        prisma.platformGameMapping.findMany({
+          where: { source: "streamhatchet_discovery" },
+          select: { platformGameName: true },
+        }),
+      ]);
+      const known = new Set([
+        ...games.map((g) => normalize(g.name)),
+        ...mappings.map((m) => normalize(m.platformGameName)),
+        ...Object.keys(STREAMHATCHET_GAME_NAME_OVERRIDES).map(normalize),
+        ...[...YOUTUBE_VIDEO_CATEGORIES].map(normalize),
+      ]);
+      return top.filter((g) => !known.has(normalize(g.gameName))).length;
+    },
+  },
+  {
+    key: "no_live_metric_row",
+    title:
+      "Creators live in 30 days with no row in the 7/30/90 file (tiles from our own figures)",
+    kind: "watch",
+    fix: "Stream Hatchet's file: asked Pere (2026-12-04).",
+    run: ({ last30 }) =>
+      count(Prisma.sql`
+        WITH acc AS (
+          SELECT coalesce(c."mergedIntoId", c.id) AS pid, a.platform, a."platformUserId"
+          FROM "PlatformAccount" a JOIN "CreatorProfile" c ON c.id = a."creatorProfileId"
+          WHERE a.platform IN ('twitch', 'youtube', 'kick')),
+        act AS (
+          SELECT DISTINCT acc.pid
+          FROM "ShChannelDaily" d
+          JOIN acc ON acc."platformUserId" = d."platformUserId"
+            AND d.platform = (CASE acc.platform WHEN 'youtube' THEN 'yt' ELSE acc.platform::text END)
+          WHERE d.date = ANY(${last30}::date[]) AND d."airtimeMinutes" > 0),
+        lm AS (
+          SELECT DISTINCT coalesce(c."mergedIntoId", c.id) AS pid
+          FROM "ShLiveMetric" m JOIN "CreatorProfile" c ON c.id = m."creatorProfileId"
+          WHERE m.date = (SELECT max(date) FROM "ShLiveMetric" WHERE date >= (now() - interval '10 days')::date)
+            AND m.level = 'creator' AND m."airtimeMinutes30d" > 0)
+        SELECT count(*) AS n
+        FROM act JOIN "CreatorProfile" p ON p.id = act.pid AND p.listed AND p."mergedIntoId" IS NULL
+        WHERE NOT EXISTS (SELECT 1 FROM lm WHERE lm.pid = act.pid)`),
+  },
+  {
+    key: "demographics_old",
+    title: "Demographics reports older than 12 months on listed profiles",
+    kind: "watch",
+    fix: "--demographics run; if the export has nothing newer, Stream Hatchet.",
+    run: () =>
+      count(Prisma.sql`
+        SELECT count(*) AS n FROM "AudienceDemographics" d
+        JOIN "CreatorProfile" c ON c.id = d."creatorProfileId" AND c.listed AND c."mergedIntoId" IS NULL
+        WHERE d."dpUpdatedAt" < now() - interval '365 days'`),
+  },
+];
+
+async function main() {
+  const startedAt = new Date();
+  const newest = await prisma.$queryRaw<{ day: Date | null }[]>`
+    SELECT max(date) AS day FROM "ShChannelDaily"
+    WHERE platform = 'twitch' AND date >= (now() - interval '10 days')::date`;
+  const newestDay = newest[0]?.day ?? new Date(Date.now() - DAY_MS);
+  const daysBack = (n: number) =>
+    Array.from({ length: n }, (_, i) =>
+      new Date(newestDay.getTime() - i * DAY_MS).toISOString().slice(0, 10),
+    );
+  const ctx: Ctx = {
+    newestDay,
+    last7: daysBack(7),
+    last14: daysBack(14),
+    last30: daysBack(30),
+  };
+
+  const previous = await prisma.ingestionRun.findFirst({
+    where: { jobType: JOB_TYPE, status: { in: ["success", "failed"] } },
+    orderBy: { startedAt: "desc" },
+    select: { metadata: true, startedAt: true },
+  });
+  const before =
+    ((previous?.metadata as { counts?: Record<string, number> } | null)
+      ?.counts as Record<string, number> | undefined) ?? {};
+
+  const counts: Record<string, number> = {};
+  const lines: string[] = [];
+  const failures: string[] = [];
+  for (const check of CHECKS) {
+    let value: number;
+    try {
+      value = await check.run(ctx);
+    } catch (error) {
+      failures.push(
+        `${check.title}: query failed (${String(error).slice(0, 200)})`,
+      );
+      lines.push(`- ERROR ${check.title}`);
+      continue;
+    }
+    counts[check.key] = value;
+    const prior = before[check.key];
+    const change =
+      prior == null
+        ? ""
+        : ` (last run ${prior}, ${value - prior >= 0 ? "+" : ""}${value - prior})`;
+    let verdict = "ok";
+    if (check.kind === "fail") {
+      const overLimit = value > (check.limit ?? 0);
+      const grew =
+        prior != null &&
+        value > (check.limit ?? 0) / 2 &&
+        value > prior * (1 + MAX_GROWTH);
+      if (overLimit || grew) {
+        verdict = "FAIL";
+        failures.push(
+          `${check.title}: ${value}${overLimit ? ` over the limit ${check.limit}` : ` up from ${prior}`}. ${check.fix}`,
+        );
+      }
+    } else {
+      verdict = "watch";
+    }
+    lines.push(`- ${verdict.toUpperCase()} ${check.title}: ${value}${change}`);
+  }
+
+  const report = [
+    `## Site parity check, data day ${newestDay.toISOString().slice(0, 10)}`,
+    "",
+    ...lines,
+    "",
+    failures.length === 0
+      ? "All checks within their limits."
+      : `### ${failures.length} failing\n${failures.map((f) => `- ${f}`).join("\n")}`,
+  ].join("\n");
+  console.log(report);
+  if (process.env.GITHUB_STEP_SUMMARY) {
+    appendFileSync(process.env.GITHUB_STEP_SUMMARY, `${report}\n`);
+  }
+
+  await prisma.ingestionRun.create({
+    data: {
+      domain: "parity",
+      scope: "site",
+      jobType: JOB_TYPE,
+      status: failures.length === 0 ? "success" : "failed",
+      startedAt,
+      finishedAt: new Date(),
+      recordsScanned: CHECKS.length,
+      recordsFailed: failures.length,
+      errorSummary: failures.length ? failures.join("\n").slice(0, 2000) : null,
+      metadata: {
+        dataDay: newestDay.toISOString().slice(0, 10),
+        counts,
+        previousRunAt: previous?.startedAt?.toISOString() ?? null,
+      },
+    },
+  });
+  if (failures.length > 0) process.exitCode = 1;
+}
+
+main()
+  .catch((error) => {
+    console.error(error);
+    process.exitCode = 1;
+  })
+  .finally(() => prisma.$disconnect());

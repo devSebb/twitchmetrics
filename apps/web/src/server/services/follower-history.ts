@@ -202,53 +202,63 @@ const PERIOD_DAYS: Record<GrowthPeriod, number | null> = {
   all: null,
 };
 
-/** Follower Growth points, in the shape the chart has always read. */
-export async function getFollowerGrowth(
-  prisma: PrismaClient,
-  input: { creatorProfileId: string; platform: Platform; period: GrowthPeriod },
-  nowMs: number = Date.now(),
-): Promise<{ snapshotAt: Date; followerCount: bigint }[]> {
-  const endDay = dayOf(nowMs);
-  const days = PERIOD_DAYS[input.period];
+type ChannelAccount = {
+  creatorProfileId: string;
+  platform: Platform;
+  platformUserId: string;
+  followerCount: bigint | null;
+  lastSyncedAt: Date | null;
+};
 
-  // This profile's channel on the platform and those left on profiles merged
-  // into it (one account per platform per profile).
-  const accounts = await prisma.platformAccount.findMany({
+/**
+ * The creator's channels on these platforms: this profile's and those left
+ * on profiles merged into it (one account per platform per profile).
+ */
+function loadChannels(
+  prisma: PrismaClient,
+  creatorProfileId: string,
+  platforms: Platform[],
+): Promise<ChannelAccount[]> {
+  return prisma.platformAccount.findMany({
     where: {
       creatorProfile: {
-        OR: [
-          { id: input.creatorProfileId },
-          { mergedIntoId: input.creatorProfileId },
-        ],
+        OR: [{ id: creatorProfileId }, { mergedIntoId: creatorProfileId }],
       },
-      platform: input.platform,
+      platform: { in: platforms },
     },
     select: {
       creatorProfileId: true,
+      platform: true,
       platformUserId: true,
       followerCount: true,
       lastSyncedAt: true,
     },
   });
-  if (accounts.length === 0) return [];
+}
+
+/**
+ * Every follower reading of these channels (all on `platform`) from `fromMs`
+ * (a UTC midnight; null = all history) to `toDay`: the daily file's and the
+ * stored points.
+ */
+async function loadReadings(
+  prisma: PrismaClient,
+  platform: Platform,
+  accounts: ChannelAccount[],
+  fromMs: number | null,
+  toDay: number,
+): Promise<FollowerReading[]> {
   const channelOfProfile = new Map(
     accounts.map((a) => [a.creatorProfileId, a.platformUserId]),
   );
-
-  const filePlatform = FILE_PLATFORM[input.platform];
+  const filePlatform = FILE_PLATFORM[platform];
   const [snapshots, fileRows] = await Promise.all([
     prisma.metricSnapshot.findMany({
       where: {
         creatorProfileId: { in: [...channelOfProfile.keys()] },
-        platform: input.platform,
+        platform,
         followerCount: { not: null },
-        ...(days
-          ? {
-              snapshotAt: {
-                gte: new Date(endDay - (days + SEED_LOOKBACK_DAYS) * DAY_MS),
-              },
-            }
-          : {}),
+        ...(fromMs != null ? { snapshotAt: { gte: new Date(fromMs) } } : {}),
       },
       select: {
         creatorProfileId: true,
@@ -266,13 +276,7 @@ export async function getFollowerGrowth(
             platformUserId: { in: accounts.map((a) => a.platformUserId) },
             followers: { not: null },
             date: {
-              in: daysBetween(
-                Math.max(
-                  FILE_FIRST_DAY,
-                  days ? endDay - (days + SEED_LOOKBACK_DAYS) * DAY_MS : 0,
-                ),
-                endDay,
-              ),
+              in: daysBetween(Math.max(FILE_FIRST_DAY, fromMs ?? 0), toDay),
             },
           },
           select: { platformUserId: true, date: true, followers: true },
@@ -291,7 +295,7 @@ export async function getFollowerGrowth(
       at: s.snapshotAt.getTime(),
       count: Number(s.followerCount),
       kind:
-        typeof source === "string" && WEAK_SOURCES[input.platform]?.has(source)
+        typeof source === "string" && WEAK_SOURCES[platform]?.has(source)
           ? "weak"
           : "snapshot",
     });
@@ -307,6 +311,29 @@ export async function getFollowerGrowth(
       kind: "file",
     });
   }
+  return readings;
+}
+
+/** Follower Growth points, in the shape the chart has always read. */
+export async function getFollowerGrowth(
+  prisma: PrismaClient,
+  input: { creatorProfileId: string; platform: Platform; period: GrowthPeriod },
+  nowMs: number = Date.now(),
+): Promise<{ snapshotAt: Date; followerCount: bigint }[]> {
+  const endDay = dayOf(nowMs);
+  const days = PERIOD_DAYS[input.period];
+
+  const accounts = await loadChannels(prisma, input.creatorProfileId, [
+    input.platform,
+  ]);
+  if (accounts.length === 0) return [];
+  const readings = await loadReadings(
+    prisma,
+    input.platform,
+    accounts,
+    days ? endDay - (days + SEED_LOOKBACK_DAYS) * DAY_MS : null,
+    endDay,
+  );
 
   const firstReading = readings.reduce(
     (min, r) => Math.min(min, r.at),
@@ -336,4 +363,98 @@ export async function getFollowerGrowth(
     snapshotAt: new Date(p.day),
     followerCount: BigInt(Math.round(p.count)),
   }));
+}
+
+/**
+ * New Followers tile: followers gained over the period on ONE platform,
+ * Twitch like Stream Hatchet BI's "New Followers - Twitch" (BI has the figure
+ * for Twitch channels only), YouTube for a creator without Twitch, nothing
+ * ("—") for the rest.
+ *
+ * Until 2026-12-04 the tile added up every platform that happened to have a
+ * reading near both ends of the period, so the platforms changed from one
+ * period to the next and Instagram, TikTok or Kick steps got in (xQc 30 days
+ * +823,965 against +34,635 on Twitch; IShowSpeed 30 days above 3 months).
+ * It now reads the same readings as the Follower Growth chart, so the tile is
+ * the chart's change over the period.
+ *
+ * BI counts gains on stream days; our readings come from stream days too (the
+ * daily file), so the figures are close but not always equal: BI's own
+ * figure is not in any file we receive.
+ */
+const NEW_FOLLOWERS_PLATFORMS: Platform[] = ["twitch", "youtube"];
+/** How far before the period the starting reading may be. */
+const BASELINE_LOOKBACK_DAYS = 120;
+
+export type FollowerGain = { gain: number | null; since: Date | null };
+
+/**
+ * The change over [startMs, endMs): per channel, its last reading in the
+ * period minus its last reading before it. Without a reading before the
+ * period a channel counts only when `partial` (6M / 1Y), from its first
+ * reading in the period, and `since` says so.
+ */
+export function followerGain(
+  readings: FollowerReading[],
+  startMs: number,
+  endMs: number,
+  partial: boolean,
+): FollowerGain {
+  const perChannel = channelDays(readings.filter((r) => r.at < endMs));
+  let gain = 0;
+  let counted = 0;
+  let since: number | null = null;
+  for (const days of perChannel.values()) {
+    const sorted = [...days].sort((a, b) => a[0] - b[0]);
+    const last = sorted.at(-1);
+    if (!last) continue;
+    const before = sorted.filter(([day]) => day < startMs).at(-1);
+    if (before) {
+      gain += last[1] - before[1];
+      counted += 1;
+      continue;
+    }
+    if (!partial || sorted.length < 2) continue;
+    const first = sorted[0]!;
+    gain += last[1] - first[1];
+    counted += 1;
+    since = since == null ? first[0] : Math.min(since, first[0]);
+  }
+  return counted === 0
+    ? { gain: null, since: null }
+    : { gain, since: since == null ? null : new Date(since) };
+}
+
+export async function getNewFollowers(
+  prisma: PrismaClient,
+  input: {
+    creatorProfileId: string;
+    /** UTC midnight of the first day. */
+    start: Date;
+    /** UTC midnight after the last day. */
+    end: Date;
+    partial: boolean;
+  },
+): Promise<FollowerGain & { platform: Platform | null }> {
+  const all = await loadChannels(
+    prisma,
+    input.creatorProfileId,
+    NEW_FOLLOWERS_PLATFORMS,
+  );
+  const platform: Platform | null = all.some((a) => a.platform === "twitch")
+    ? "twitch"
+    : all.some((a) => a.platform === "youtube")
+      ? "youtube"
+      : null;
+  if (!platform) return { gain: null, since: null, platform: null };
+  const startMs = input.start.getTime();
+  const endMs = input.end.getTime();
+  const readings = await loadReadings(
+    prisma,
+    platform,
+    all.filter((a) => a.platform === platform),
+    startMs - BASELINE_LOOKBACK_DAYS * DAY_MS,
+    endMs - DAY_MS,
+  );
+  return { ...followerGain(readings, startMs, endMs, input.partial), platform };
 }

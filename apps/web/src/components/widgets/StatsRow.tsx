@@ -17,7 +17,11 @@ import {
   type MetricInfo,
 } from "@/lib/constants/metric-info";
 import { InfoTip } from "@/components/shared/InfoTip";
-import { DEFAULT_STAT_PERIOD, type StatsContext } from "@/lib/stats-period";
+import {
+  DEFAULT_STAT_PERIOD,
+  STREAMING_HISTORY_START,
+  type StatsContext,
+} from "@/lib/stats-period";
 import { trpc } from "@/lib/trpc";
 import type { SerializedProfile } from "@/components/dashboard/DashboardGrid";
 
@@ -175,9 +179,20 @@ export function StatsRow({ profile, statsContext }: StatsRowProps) {
     { staleTime: 300_000 },
   );
 
+  // A period that starts before our streaming history (1Y) covers only the
+  // days we have: the tiles say "since <first day>" and their cards name the
+  // days they really cover.
+  const historyStart =
+    streamingStats &&
+    Date.parse(streamingStats.periodStart) < Date.parse(STREAMING_HISTORY_START)
+      ? STREAMING_HISTORY_START
+      : null;
+  const streamingNote = historyStart
+    ? `since ${formatUtcDay(historyStart)}`
+    : undefined;
   // Every tile's card names the exact days it covers.
   const range = streamingStats
-    ? `${formatUtcDay(streamingStats.periodStart)} – ${formatUtcDay(streamingStats.periodEnd)}`
+    ? `${formatUtcDay(historyStart ?? streamingStats.periodStart)} – ${formatUtcDay(streamingStats.periodEnd)}`
     : null;
   const info = (entry: MetricInfo) =>
     range ? withWindow(entry, range) : entry;
@@ -331,6 +346,7 @@ export function StatsRow({ profile, statsContext }: StatsRowProps) {
                   key={def.label}
                   label={def.label}
                   value={def.value}
+                  note={def.value === "—" ? undefined : streamingNote}
                   {...(def.platforms ? { platforms: def.platforms } : {})}
                   info={def.info}
                 />

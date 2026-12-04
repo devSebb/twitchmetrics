@@ -77,3 +77,13 @@ jobs:
       - name: Build rankings
         if: ${{ !inputs.dry_run }}
         run: npx tsx workers/build-rankings.ts --write
+
+      # What the site shows against Stream Hatchet's own data, for every listed
+      # creator: Twitch counts vs the daily file, header totals, "Last
+      # streamed", split contacts, missing game pages, file freshness
+      # (workers/check-site-parity.ts). Last step of the morning's imports;
+      # red when a check is over its limit or grew by half since the last run.
+      # The report is in this run's summary.
+      - name: Site parity check
+        if: ${{ !inputs.dry_run && !cancelled() }}
+        run: npx tsx workers/check-site-parity.ts
