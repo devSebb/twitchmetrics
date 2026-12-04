@@ -1,6 +1,6 @@
 import type { Metadata } from "next";
 import { Fragment, cache } from "react";
-import { notFound } from "next/navigation";
+import { notFound, permanentRedirect } from "next/navigation";
 import { db } from "@/server/db";
 import { serializeBigInt } from "@/app/api/_lib/serialize";
 import { formatNumber } from "@/lib/utils/format";
@@ -53,6 +53,16 @@ export function generateStaticParams() {
 }
 
 const WEEK_MS = 7 * 24 * 60 * 60 * 1000;
+
+/**
+ * Game addresses that now belong to another game. "helldivers-2" held Old
+ * School RuneScape's Twitch id (459931) under the name Helldivers 2, so its
+ * page mixed the two games; on 2026-12-04 that row became Old School
+ * RuneScape and its address points to the real Helldivers 2.
+ */
+const MOVED_GAME_SLUGS: Record<string, string> = {
+  "helldivers-2": "helldivers-2-1",
+};
 
 // cache: the metadata and the page both ask for the game in one render.
 const getGame = cache(async (slug: string) => {
@@ -145,6 +155,8 @@ export default async function GamePage({ params }: PageProps) {
   const game = await getGame(slug);
 
   if (!game) {
+    const moved = MOVED_GAME_SLUGS[slug];
+    if (moved) permanentRedirect(`/game/${moved}`);
     notFound();
   }
 

@@ -45,6 +45,10 @@
       "schedule": "30 8 * * *"
     },
     {
+      "path": "/api/cron/revalidate",
+      "schedule": "30 9 * * *"
+    },
+    {
       "path": "/api/cron/dispatch/yt-subscribers",
       "schedule": "30 11 * * *"
     },

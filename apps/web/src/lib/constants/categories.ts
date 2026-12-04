@@ -48,6 +48,10 @@ export const NON_GAME_CATEGORIES: Record<string, Vertical> = {
   "Virtual Casino": "sports",
   "Kings League": "sports",
   "Always On": "other",
+  // Stream Hatchet / Kick category names (game pages created 2026-12-04).
+  "Software Development": "creative",
+  Reaction: "other",
+  "Kick Bounties": "other",
 };
 
 type GameForClassify = {

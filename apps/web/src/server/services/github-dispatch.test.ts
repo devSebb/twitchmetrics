@@ -16,8 +16,11 @@ describe("dispatch slots", () => {
     const vercel = JSON.parse(
       readFileSync(path.join(APP_ROOT, "vercel.json"), "utf8"),
     ) as { crons: { path: string; schedule: string }[] };
+    const dispatchCrons = vercel.crons.filter((cron) =>
+      cron.path.startsWith("/api/cron/dispatch/"),
+    );
     const fromVercel = Object.fromEntries(
-      vercel.crons.map((cron) => [cron.path, cron.schedule]),
+      dispatchCrons.map((cron) => [cron.path, cron.schedule]),
     );
     const fromSlots = Object.fromEntries(
       Object.entries(DISPATCH_SLOTS).map(([name, slot]) => [
@@ -26,7 +29,14 @@ describe("dispatch slots", () => {
       ]),
     );
     expect(fromVercel).toEqual(fromSlots);
-    expect(vercel.crons).toHaveLength(Object.keys(DISPATCH_SLOTS).length);
+    expect(dispatchCrons).toHaveLength(Object.keys(DISPATCH_SLOTS).length);
+    // The only cron that is not a dispatch: marking pages stale after the
+    // daily imports (app/api/cron/revalidate).
+    expect(
+      vercel.crons
+        .filter((cron) => !cron.path.startsWith("/api/cron/dispatch/"))
+        .map((cron) => cron.path),
+    ).toEqual(["/api/cron/revalidate"]);
   });
 
   it("every slot targets a workflow that takes its inputs by dispatch", () => {

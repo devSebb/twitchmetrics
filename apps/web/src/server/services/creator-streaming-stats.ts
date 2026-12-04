@@ -131,6 +131,7 @@ export async function loadSessionSpans(
     },
     select: {
       creatorProfileId: true,
+      platform: true,
       streamBeginsAt: true,
       streamEndsAt: true,
     },

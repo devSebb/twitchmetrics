@@ -37,6 +37,7 @@ import {
   streamHatchetRollupIdentityWhere,
 } from "@/server/services/streamhatchet-identity";
 import { getViewerHistory } from "@/server/services/viewer-history";
+import { getFollowerGrowth } from "@/server/services/follower-history";
 import { getStoredTopClips } from "@/server/services/creator-clips";
 
 type StreamSession = {
@@ -114,43 +115,9 @@ export const snapshotRouter = router({
         period: z.enum(["7d", "30d", "90d", "1y", "all"]).default("30d"),
       }),
     )
-    .query(async ({ ctx, input }) => {
-      const periodMap: Record<string, number | null> = {
-        "7d": 7,
-        "30d": 30,
-        "90d": 90,
-        "1y": 365,
-        all: null,
-      };
-      const days = periodMap[input.period];
-
-      const since = days
-        ? new Date(Date.now() - days * 24 * 60 * 60 * 1000)
-        : undefined;
-
-      // Readings without a follower count (Kick polls store viewers only)
-      // say nothing about followers; drawn as 0 they made the line dive.
-      const snapshots = await ctx.prisma.metricSnapshot.findMany({
-        where: {
-          creatorProfileId: input.creatorProfileId,
-          platform: input.platform,
-          followerCount: { not: null },
-          ...(since ? { snapshotAt: { gte: since } } : {}),
-        },
-        select: {
-          snapshotAt: true,
-          followerCount: true,
-          followingCount: true,
-          totalViews: true,
-          subscriberCount: true,
-          postCount: true,
-          extendedMetrics: true,
-        },
-        orderBy: { snapshotAt: "asc" },
-      });
-
-      return snapshots;
-    }),
+    // One point per day from Stream Hatchet's daily file and the stored
+    // readings, every channel of the creator included (follower-history.ts).
+    .query(({ ctx, input }) => getFollowerGrowth(ctx.prisma, input)),
 
   // Viewer history for the Viewer Count widget (see services/viewer-history).
   getViewerHistory: publicProcedure

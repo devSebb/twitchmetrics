@@ -406,6 +406,54 @@ describe("averageSessionAirtime", () => {
     expect(result).toEqual({ sessions: 1, meanSeconds: 72 * 3600 + 60 });
   });
 
+  // QA 2026-12-03: BI lists Trymacs's single 109 h Twitch stream (18-22 Nov)
+  // as two sessions, the first 72 h long.
+  it("cuts a long Twitch or Kick stream into consecutive 72 h sessions", () => {
+    const month = completeDayWindow(30, new Date("2026-12-02T00:00:00Z"));
+    for (const platform of ["twitch", "kick"]) {
+      const result = averageSessionAirtime(
+        [
+          {
+            ...span("2026-11-18T10:34:00Z", "2026-11-22T23:49:00Z"),
+            platform,
+          },
+        ],
+        month,
+      );
+      // 72 h + 37 h 15 m.
+      expect(result).toEqual({
+        sessions: 2,
+        meanSeconds: Math.round(((109 * 60 + 15) * 60) / 2),
+      });
+    }
+  });
+
+  it("still cuts a long YouTube stream into one session per day", () => {
+    const result = averageSessionAirtime(
+      [
+        {
+          ...span("2026-11-08T12:00:00Z", "2026-11-12T06:00:00Z"),
+          platform: "yt",
+        },
+      ],
+      week,
+    );
+    expect(result?.sessions).toBe(5);
+  });
+
+  it("keeps a Twitch stream up to 73 h as one session", () => {
+    const result = averageSessionAirtime(
+      [
+        {
+          ...span("2026-11-07T00:00:00Z", "2026-11-10T00:01:00Z"),
+          platform: "twitch",
+        },
+      ],
+      week,
+    );
+    expect(result).toEqual({ sessions: 1, meanSeconds: 72 * 3600 + 60 });
+  });
+
   it("drops the daily sessions of a long stream that fall outside the window", () => {
     // Ended 3 Nov; its last session (1-3 Nov) is before the window.
     expect(

@@ -157,10 +157,17 @@ export function buildCreatorHero(
   creator: CreatorHeroData,
   options: { owner?: boolean; now?: Date } = {},
 ): CreatorHeroModel {
-  const counted = creator.platformAccounts.map((account) => ({
-    account,
-    count: toCount(account.followerCount),
-  }));
+  const counted = creator.platformAccounts.map((account) => {
+    const count = toCount(account.followerCount);
+    // Kick followers come only from Stream Hatchet's social export, and a
+    // channel it has no reach for is stored as 0 (2026-12-03: 14,162 of
+    // 80,697 Kick accounts on listed profiles, most of them live that month).
+    // That is "not known", not "no followers": show it as missing.
+    return {
+      account,
+      count: account.platform === "kick" && count === 0 ? null : count,
+    };
+  });
   const sum = counted.reduce((total, item) => total + (item.count ?? 0), 0);
   const max = counted.reduce((top, item) => Math.max(top, item.count ?? 0), 0);
 

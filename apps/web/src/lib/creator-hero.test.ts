@@ -119,6 +119,23 @@ describe("platform cells", () => {
     expect(hero.total).toBe("900");
   });
 
+  it("shows a Kick count of 0 as not known, but keeps a real 0 elsewhere", () => {
+    const hero = buildCreatorHero(
+      creator([
+        ["twitch", "sample", "900"],
+        ["kick", "sample", "0"],
+        ["x", "sample", "0"],
+      ]),
+    );
+    expect(
+      hero.cells.map((cell) => [cell.platform, cell.display, cell.missing]),
+    ).toEqual([
+      ["twitch", "900", false],
+      ["x", "0", false],
+      ["kick", "—", true],
+    ]);
+  });
+
   it("gives a platform under a tenth of a percent a readable share and a visible bar", () => {
     const hero = buildCreatorHero(
       creator([

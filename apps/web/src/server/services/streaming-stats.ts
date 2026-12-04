@@ -235,7 +235,16 @@ export type VodAirtime = { startedAt: Date; durationSeconds: number };
 const MINUTE_MS = 60_000;
 
 /** One stream as Stream Hatchet's session feed records it. */
-export type SessionSpan = { streamBeginsAt: Date; streamEndsAt: Date };
+export type SessionSpan = {
+  streamBeginsAt: Date;
+  streamEndsAt: Date;
+  /**
+   * Stream Hatchet platform code ("twitch", "kick", "yt"). Decides how a
+   * stream over 73 h is cut into BI's sessions (see biSessions); a span
+   * without one is cut the YouTube way.
+   */
+  platform?: string;
+};
 
 export type SessionAverage = {
   /** Recorded streams that touch the window. */
@@ -252,6 +261,8 @@ const BI_SESSION_WINDOW_DAYS = 3;
  * lists one to one.
  */
 const BI_LONG_SESSION_MS = BI_SESSION_WINDOW_DAYS * DAY_MS + 60 * 60 * 1000;
+/** Length of each of BI's sessions when a Twitch or Kick stream runs long. */
+const BI_TWITCH_BLOCK_MS = BI_SESSION_WINDOW_DAYS * DAY_MS;
 
 /**
  * One stored stream as the sessions Stream Hatchet BI lists for it, as
@@ -266,12 +277,25 @@ const BI_LONG_SESSION_MS = BI_SESSION_WINDOW_DAYS * DAY_MS + 60 * 60 * 1000;
  * his merged stream of 5,010 h made the average 70 h against BI's 27 h 50 m.
  * So a stream longer than the window is taken apart again, one session per
  * UTC day it was live on, from two days before that day to its end.
+ *
+ * Twitch and Kick are different: BI cuts a long stream into consecutive,
+ * non-overlapping 72 h sessions from its start (QA 2026-12-03: Trymacs's
+ * single 109 h Twitch stream of 18-22 Nov is two of BI's sessions, 23 in
+ * 30 days / 10h49m; the YouTube cut gave 26 / 15h15m). Checked on the 66
+ * creators of the 2026-12-03 QA: 186 of 189 Avg Airtime cells within 5 % of
+ * BI (179 before), only the 9 cells with a Twitch marathon changed.
  */
 function biSessions(span: SessionSpan): [number, number][] {
   const begin = span.streamBeginsAt.getTime();
   const end = span.streamEndsAt.getTime();
   if (end - begin <= BI_LONG_SESSION_MS) return [[begin, end]];
   const sessions: [number, number][] = [];
+  if (span.platform === "twitch" || span.platform === "kick") {
+    for (let start = begin; start < end; start += BI_TWITCH_BLOCK_MS) {
+      sessions.push([start, Math.min(end, start + BI_TWITCH_BLOCK_MS)]);
+    }
+    return sessions;
+  }
   // The stream's last instant belongs to the day it ended on.
   const lastDayStart = Math.floor((end - 1) / DAY_MS) * DAY_MS;
   for (

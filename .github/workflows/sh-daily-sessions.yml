@@ -157,6 +157,14 @@ jobs:
           npx tsx workers/streamhatchet-profile-game.ts \
             --days "$DAYS" --profile "" --write
 
+      # Twitch follower counts from the profile file just imported (equal to
+      # Twitch and BI). Until 2026-12 they came from the weekly social export,
+      # weeks or months old on most small channels (144,527 of 235,673 listed
+      # Twitch channels more than 5 % off on 2026-12-03). Under a minute.
+      - name: Twitch follower counts from the daily file
+        if: ${{ !cancelled() }}
+        run: npx tsx workers/sh-twitch-followers.ts --days "$DAYS" --write
+
       # "Last streamed", active flag and main game on every unclaimed profile,
       # from the rollups rebuilt above. Until 2026-12 only the Sunday catalog job
       # did this, so by Saturday 124,000 creators who had streamed that week

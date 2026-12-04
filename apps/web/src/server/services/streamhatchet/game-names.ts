@@ -51,6 +51,10 @@ export const STREAMHATCHET_GAME_NAME_OVERRIDES: Readonly<
   "Persona 3 Reload": "persona3-reload",
   "atlus persona 5 the royal": "persona-5-royal",
   "Fears to Fathom: Scratch Creek": "fears-to-fathom-scratch-creek",
+  // Twitch files both under the catalog game's category id (2026-12-04):
+  // a rename and a spelling.
+  Stalzone: "stalcraft-x",
+  "Meccha Chameleon": "meccha-chamereon",
 };
 
 /**

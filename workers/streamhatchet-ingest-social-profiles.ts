@@ -1491,6 +1491,8 @@ const REFRESH_SNAPSHOT_SOURCE = "streamhatchet_social_profiles";
 const SOCIAL_LINKS_SNAPSHOT_SOURCE = "streamhatchet_social_links";
 const UPDATE_BATCH = 1000;
 const TOUCH_BATCH = 5000;
+/** Twitch channels live this recently get their count from the daily file. */
+const TWITCH_FILE_DAYS = 35;
 
 /** The export folder name carries the data's as-of date — stamp with that, not now. */
 function snapshotExportDate(snapshot: string): Date {
@@ -1715,6 +1717,21 @@ async function refreshFollowersFromExport(
   // YouTube live-channels harvest) wrote after the export date. Kick has no
   // fresher source (kick-channel-snapshot bumps lastSyncedAt without a
   // count), so Kick skips the guard and lastSyncedAt never moves backwards.
+  //
+  // Twitch: a channel live in the last TWITCH_FILE_DAYS days gets its count
+  // every day from Stream Hatchet's daily channel file
+  // (workers/sh-twitch-followers.ts), which equals Twitch and BI. The
+  // export's Twitch figure is weeks or months old (lulu_panzona 913 against
+  // 6,311, 2026-12-02) and must not replace it. The export stays the source
+  // for Twitch channels the file has not seen lately.
+  const twitchFileDays: string[] = [];
+  for (let i = 0; i < TWITCH_FILE_DAYS; i += 1) {
+    twitchFileDays.push(
+      new Date(snapshotAt.getTime() - i * 86_400_000)
+        .toISOString()
+        .slice(0, 10),
+    );
+  }
   let updatedRows = 0;
   const appliedIds = new Set<string>();
   for (let i = 0; i < changed.length; i += UPDATE_BATCH) {
@@ -1730,6 +1747,16 @@ async function refreshFollowersFromExport(
         FROM (VALUES ${tuples}) AS v(id, reach)
         WHERE a."id" = v.id
           AND (a.platform = 'kick' OR a."lastSyncedAt" IS NULL OR a."lastSyncedAt" < ${snapshotAt})
+          AND NOT (
+            a.platform = 'twitch'
+            AND EXISTS (
+              SELECT 1 FROM "ShChannelDaily" d
+              WHERE d.platform = 'twitch'
+                AND d.date = ANY(${twitchFileDays}::date[])
+                AND d."platformUserId" = a."platformUserId"
+                AND d.followers IS NOT NULL AND d.followers > 0
+            )
+          )
         RETURNING a."id"::text AS id
       `),
     );
