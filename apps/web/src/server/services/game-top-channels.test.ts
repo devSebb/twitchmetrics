@@ -34,13 +34,14 @@ describe("isTopChannelLive", () => {
   it("keeps each writer's rows only while that writer would refresh them", () => {
     expect(
       isTopChannelLive(
-        { source: "twitch_api", updatedAt: minutesAgo(70) },
+        { source: "twitch_api", updatedAt: minutesAgo(110) },
         NOW,
       ),
     ).toBe(true);
+    // Hourly since 2026-12-05: gone after one missed run.
     expect(
       isTopChannelLive(
-        { source: "twitch_api", updatedAt: minutesAgo(80) },
+        { source: "twitch_api", updatedAt: minutesAgo(130) },
         NOW,
       ),
     ).toBe(false);
@@ -85,7 +86,7 @@ describe("liveTopChannelWhere", () => {
   it("allows exactly the live sources, each with its own cutoff", () => {
     expect(liveTopChannelWhere(NOW)).toEqual({
       OR: [
-        { source: "twitch_api", updatedAt: { gte: minutesAgo(75) } },
+        { source: "twitch_api", updatedAt: { gte: minutesAgo(120) } },
         { source: "kick_api", updatedAt: { gte: minutesAgo(120) } },
         { source: "streamhatchet_live", updatedAt: { gte: minutesAgo(120) } },
       ],

@@ -11,14 +11,15 @@ const MINUTE_MS = 60 * 1000;
  * a retired writer (source "api") that nothing deletes, and Stream Hatchet live
  * rows that the 5-games-an-hour rotation leaves in place for a day or more.
  *
- * - twitch_api: game-snapshot, every 30 min — two missed runs and it's gone.
+ * - twitch_api: game-snapshot, hourly since 2026-12-05 (every 30 min before)
+ *   — a missed run and it's gone.
  * - kick_api: kick-category-snapshot, hourly.
  * - streamhatchet_live: live-channels, hourly, but each game only every ~20 h,
  *   so in practice a game shows them for the hour after its turn.
  * Any other source is never shown.
  */
 export const TOP_CHANNEL_MAX_AGE_MS: Readonly<Record<string, number>> = {
-  twitch_api: 75 * MINUTE_MS,
+  twitch_api: 2 * 60 * MINUTE_MS,
   kick_api: 2 * 60 * MINUTE_MS,
   streamhatchet_live: 2 * 60 * MINUTE_MS,
 };

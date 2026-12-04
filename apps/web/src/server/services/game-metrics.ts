@@ -14,29 +14,43 @@ type GameDerivedMetrics = {
 };
 
 const HALF_HOUR_MS = 30 * 60 * 1000;
+const HOUR_MS = 60 * 60 * 1000;
 const DAY_MS = 24 * 60 * 60 * 1000;
 const WEEK_MS = 7 * DAY_MS;
 
 /**
+ * Game snapshots ran every 30 minutes until this day and hourly from it
+ * (2026-12-04, to let the database sleep more: the 30-minute job alone kept
+ * it awake ~10 h a day). Readings before it keep their 30 minutes.
+ */
+export const GAME_SNAPSHOT_HOURLY_FROM = Date.UTC(2026, 11, 5);
+
+/** How long a reading taken at `at` stands for when the next one is on time. */
+function readingInterval(at: Date): number {
+  return at.getTime() >= GAME_SNAPSHOT_HOURLY_FROM ? HOUR_MS : HALF_HOUR_MS;
+}
+
+/**
  * Milliseconds each (time-ordered) snapshot stands for: the gap to the next
- * snapshot, clamped to [0, 30 min]; the last one gets 30 min. Snapshots that
- * share a timestamp (legacy retry duplicates) get ~0 weight, and a gap in
- * coverage never lets one reading dominate.
+ * snapshot, clamped to [0, the reading interval]; the last one gets the
+ * interval. Snapshots that share a timestamp (legacy retry duplicates) get
+ * ~0 weight, and a gap in coverage never lets one reading dominate.
  */
 export function intervalWeights(
   snapshots: Pick<SnapshotLike, "snapshotAt">[],
 ): number[] {
   return snapshots.map((current, index) => {
+    const span = readingInterval(current.snapshotAt);
     const next = snapshots[index + 1];
     return next
       ? Math.max(
           0,
           Math.min(
-            HALF_HOUR_MS,
+            span,
             next.snapshotAt.getTime() - current.snapshotAt.getTime(),
           ),
         )
-      : HALF_HOUR_MS;
+      : span;
   });
 }
 

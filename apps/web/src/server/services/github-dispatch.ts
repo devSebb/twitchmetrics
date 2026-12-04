@@ -31,20 +31,17 @@ export type DispatchSlot = {
 /** Job ids are workers/run-job.ts CRON_FUNCTION_IDS; a slot's jobs run one
  * after the other, in this order. */
 export const DISPATCH_SLOTS = {
-  // Live game stats, every platform on the same 30-min slot: Stream Hatchet's
-  // one call first (seconds), then the Twitch snapshot (minutes).
+  // Live game stats, every platform in one hourly run: Stream Hatchet's one
+  // call first (seconds), then the Twitch snapshot (minutes), then Kick's
+  // categories. Until 2026-12-04 this ran every 30 minutes, and an "hourly"
+  // slot at :20 ran Kick's categories and Stream Hatchet's live channels; the
+  // three wake-ups an hour kept the database awake ~16 h a day. Live channels
+  // was dropped: each game showed its rows for about an hour every ~20 hours.
   game: {
-    cron: "*/30 * * * *",
-    workflow: "scheduled-jobs.yml",
-    inputs: { jobs: "streamhatchet-live-games-snapshot game-snapshot" },
-  },
-  // Live channels first: its Stream Hatchet calls are done by :22, clear of
-  // the live games call at :30.
-  hourly: {
-    cron: "20 * * * *",
+    cron: "0 * * * *",
     workflow: "scheduled-jobs.yml",
     inputs: {
-      jobs: "streamhatchet-live-channels-snapshot kick-category-snapshot",
+      jobs: "streamhatchet-live-games-snapshot game-snapshot kick-category-snapshot",
     },
   },
   "kick-channels": {

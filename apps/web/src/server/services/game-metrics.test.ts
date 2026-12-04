@@ -143,6 +143,17 @@ describe("deriveGameMetrics", () => {
 });
 
 describe("intervalWeights", () => {
+  it("lets an hourly reading from 2026-12-05 stand for its hour", () => {
+    const at = (iso: string) => ({ snapshotAt: new Date(iso) });
+    expect(
+      intervalWeights([
+        at("2026-12-05T10:00:00.000Z"),
+        at("2026-12-05T11:00:00.000Z"),
+        at("2026-12-05T14:00:00.000Z"),
+      ]),
+    ).toEqual([60 * 60_000, 60 * 60_000, 60 * 60_000]);
+  });
+
   it("clamps gaps to 30 minutes and gives the last snapshot 30 minutes", () => {
     const at = (iso: string) => ({
       snapshotAt: new Date(iso),

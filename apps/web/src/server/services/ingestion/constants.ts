@@ -83,7 +83,8 @@ export const CREATOR_SNAPSHOT_INTERVAL_MS: Record<SnapshotTier, number> = {
   tier3: 7 * 24 * 60 * 60 * 1000,
 };
 
-export const GAME_SNAPSHOT_INTERVAL_MS = 30 * 60 * 1000;
+/** Hourly since 2026-12-05 (every 30 min before; see game-metrics.ts). */
+export const GAME_SNAPSHOT_INTERVAL_MS = 60 * 60 * 1000;
 export const GAME_SNAPSHOT_STALE_MS = 2 * 60 * 60 * 1000;
 
 export function supportsCreatorSnapshots(

@@ -142,7 +142,7 @@ export const CREATOR_LIST_INFO = {
 
 /** Where the game page's header figures and both charts come from. */
 const GAME_SERIES_SOURCE =
-  "Stream Hatchet live data for Twitch, Kick and YouTube, every 30 minutes. When it has no reading: Twitch API (every 30 minutes) and Kick API (hourly).";
+  "Stream Hatchet's per-minute data for past days. Today: Stream Hatchet live data for Twitch, Kick and YouTube, hourly; when it has no reading, Twitch API and Kick API (hourly).";
 
 export const GAME_INFO = {
   avgViewers7d: {
@@ -152,7 +152,7 @@ export const GAME_INFO = {
   },
   peakViewers24h: {
     title: "Peak Viewers · 24h",
-    body: "The highest reading in the last 24 hours, per platform. Combined is the most people watching on all platforms at the same moment; it is lower than the rows added up when they peak at different times. Readings are 30 minutes apart, so a shorter spike between two readings isn't caught.",
+    body: "The highest reading in the last 24 hours, per platform. Combined is the most people watching on all platforms at the same moment; it is lower than the rows added up when they peak at different times. Today's readings are an hour apart, so a shorter spike between two of them isn't caught; past days use Stream Hatchet's per-minute data.",
     source: GAME_SERIES_SOURCE,
   },
   liveViewers: {
@@ -172,12 +172,12 @@ export const GAME_INFO = {
   },
   viewership: {
     title: "Viewership",
-    body: "People watching the game over time, stacked by platform, so the top edge is the total. One reading every 30 minutes; a spike shorter than that can fall between two readings. The average and peak above the chart use the same readings as the header. Click a platform in the legend to hide it. A platform appears from its first reading; the note under the chart says when. Days our readings failed are drawn faded at Stream Hatchet's average for the day; the peak leaves them out.",
+    body: "People watching the game over time, stacked by platform, so the top edge is the total. Past days come from Stream Hatchet's per-minute data; today has one reading an hour, so a spike shorter than that can fall between two readings. The average and peak above the chart use the same readings as the header. Click a platform in the legend to hide it. A platform appears from its first reading; the note under the chart says when. Days our readings failed are drawn faded at Stream Hatchet's average for the day; the peak leaves them out.",
     source: GAME_SERIES_SOURCE,
   },
   channelActivity: {
     title: "Live Channels",
-    body: "Channels streaming the game over time, stacked by platform, so the top edge is the total. One reading every 30 minutes. Click a platform in the legend to hide it.",
+    body: "Channels streaming the game over time, stacked by platform, so the top edge is the total. Past days come from Stream Hatchet's per-minute data; today has one reading an hour. Click a platform in the legend to hide it.",
     source: `${GAME_SERIES_SOURCE} Twitch's and Kick's own counts stop at the top 5,000 streams and the top 100 channels per category, so a count at that limit is left out.`,
   },
   mostWatched: {
@@ -193,13 +193,12 @@ export const GAME_INFO = {
   emerging: {
     title: "Emerging Channels",
     body: "Twitch channels that went live in the last 12 hours, by current viewers, leaving out the six biggest live channels on the game right now. When there are fewer than five, the next-biggest live channels fill in.",
-    source: "Twitch API, every 30 minutes.",
+    source: "Twitch API, hourly.",
   },
   broadcastLanguages: {
     title: "Top Broadcast Languages",
     body: "Share of the game's live Twitch streams in each language. It counts streams, not viewers: one big English stream counts the same as one small one.",
-    source:
-      "Twitch API, every 30 minutes: the language each live stream is set to.",
+    source: "Twitch API, hourly: the language each live stream is set to.",
   },
 } satisfies Record<string, MetricInfo>;
 

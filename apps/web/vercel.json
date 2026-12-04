@@ -6,11 +6,7 @@
   "crons": [
     {
       "path": "/api/cron/dispatch/game",
-      "schedule": "*/30 * * * *"
-    },
-    {
-      "path": "/api/cron/dispatch/hourly",
-      "schedule": "20 * * * *"
+      "schedule": "0 * * * *"
     },
     {
       "path": "/api/cron/dispatch/kick-channels",
