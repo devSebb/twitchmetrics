@@ -147,4 +147,28 @@ describe("public creator presentation used by profile, kit and owner kit preview
     expect(sparse.headerData.lastSnapshotAt).toBeNull();
     expect(sparse.headerData.platformAccounts).toEqual([]);
   });
+
+  it("dates the counts by their newest update, like BI's socials last updated", async () => {
+    const account = (platform: string, iso: string) => ({
+      platform,
+      platformUsername: "sample",
+      platformUrl: null,
+      followerCount: 100n,
+      otherChannelsFollowerCount: null,
+      totalViews: null,
+      postCount: null,
+      lastSyncedAt: new Date(iso),
+      isOAuthConnected: false,
+      discoverySource: null,
+    });
+    const view = await getPublicCreatorView(
+      fixture({
+        platformAccounts: [
+          account("kick", "2026-11-30T00:00:00Z"),
+          account("twitch", "2026-12-03T23:59:59Z"),
+        ],
+      } as never),
+    );
+    expect(view.headerData.lastSnapshotAt).toBe("2026-12-03T23:59:59.000Z");
+  });
 });

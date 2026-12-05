@@ -119,6 +119,16 @@ describe("platform cells", () => {
     expect(hero.total).toBe("900");
   });
 
+  it("shows no handle for a YouTube channel id", () => {
+    const hero = buildCreatorHero(
+      creator([
+        ["youtube", "UCSJ4gkVC6NrvII8umztf0Ow", "15800000"],
+        ["twitch", "lofigirl", "76263"],
+      ]),
+    );
+    expect(hero.cells.map((cell) => cell.handle)).toEqual(["", "@lofigirl"]);
+  });
+
   it("shows a Kick count of 0 as not known, but keeps a real 0 elsewhere", () => {
     const hero = buildCreatorHero(
       creator([

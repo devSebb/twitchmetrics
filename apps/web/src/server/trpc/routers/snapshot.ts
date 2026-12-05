@@ -530,6 +530,7 @@ export const snapshotRouter = router({
           ? [newFollowers.platform]
           : [];
       const followersSince = newFollowers.since;
+      const followersApproximate = newFollowers.approximate;
 
       // Airtime from Twitch Videos API
       let airTimeSeconds: number | null = null;
@@ -784,6 +785,8 @@ export const snapshotRouter = router({
         streamCount,
         // Null when no platform has a reading near both window edges.
         followersGain,
+        // YouTube's rounded counts: the gain is approximate ("≈").
+        followersApproximate,
         followerPlatforms: platformsWithFollowerData,
         // Set when the gain starts after the period does (tracking began later).
         followersSince: followersSince?.toISOString() ?? null,

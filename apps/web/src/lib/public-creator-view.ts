@@ -82,19 +82,16 @@ export type PublicCreator = NonNullable<
  * Never send the raw database profile or private owner analytics to a client. */
 export async function getPublicCreatorView(creator: PublicCreator) {
   const isClaimed = creator.state === "claimed" || creator.state === "premium";
-  // The label sits under the audience counts, so it is the age of the oldest
-  // count shown, not the newest: a Twitch count read 4 hours ago said
-  // "Updated 4h ago" over Instagram and TikTok counts ten days old.
-  const countSyncs = creator.platformAccounts
-    .filter((account) => account.followerCount != null)
-    .map((account) => account.lastSyncedAt)
-    .filter((value): value is Date => value != null);
-  const lastUpdatedAt =
-    countSyncs.length > 0
-      ? new Date(Math.min(...countSyncs.map((value) => value.getTime())))
-      : getLatestTimestamp(
-          creator.platformAccounts.map((account) => account.lastSyncedAt),
-        );
+  // "Socials last updated <date>", as Stream Hatchet BI labels its creator
+  // header: the newest count update. Until 2026-12-04 it was the oldest, with
+  // a "May be outdated" warning, which read "Updated 4d ago · May be
+  // outdated" on most creators every week because Kick and Instagram counts
+  // arrive weekly (Sebb's call: like BI).
+  const lastUpdatedAt = getLatestTimestamp(
+    creator.platformAccounts
+      .filter((account) => account.followerCount != null)
+      .map((account) => account.lastSyncedAt),
+  );
   const avatarUrl = resolveAvatar("creator", {
     creator: {
       avatarUrl: creator.avatarUrl,

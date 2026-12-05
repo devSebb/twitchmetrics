@@ -141,6 +141,10 @@ export function lastStreamedLabel(
 
 function handleFor(username: string): string {
   const handle = username.trim();
+  // A YouTube channel id ("UCSJ4gk...") is not a handle: 11,377 channels had
+  // one stored (2026-12-04), and Stream Hatchet's export has no handle for
+  // them either. Show none rather than "@UCSJ4gk...".
+  if (/^UC[A-Za-z0-9_-]{22}$/.test(handle)) return "";
   // A name with spaces is a channel title (common on YouTube), not a handle.
   if (!handle || /\s/.test(handle) || handle.startsWith("@")) return handle;
   return `@${handle}`;

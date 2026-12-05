@@ -266,22 +266,33 @@ export function StatsRow({ profile, statsContext }: StatsRowProps) {
           `${formatUtcDay(followersSince)} – ${formatUtcDay(streamingStats.periodEnd)}`,
         )
       : info(CREATOR_STATS_INFO.newFollowers);
+  // YouTube rounds counts of 100K+ to three digits, so the change is too.
+  const approximate = gain != null && streamingStats?.followersApproximate;
   const newFollowersDef = {
     label: creatorStatLabel("newFollowers", period),
     value:
       gain == null
         ? "—"
-        : gain > 0
-          ? `+${formatNumber(gain)}`
-          : gain < 0
-            ? `-${formatNumber(Math.abs(gain))}`
-            : "0",
+        : `${approximate ? "≈ " : ""}${
+            gain > 0
+              ? `+${formatNumber(gain)}`
+              : gain < 0
+                ? `-${formatNumber(Math.abs(gain))}`
+                : "0"
+          }`,
     note:
       gain != null && followersSince
         ? `since ${formatUtcDay(followersSince)}`
-        : undefined,
+        : approximate
+          ? "YouTube rounds big counts"
+          : undefined,
     platforms: streamingStats?.followerPlatforms,
-    info: newFollowersInfo,
+    info: approximate
+      ? {
+          ...newFollowersInfo,
+          body: `${newFollowersInfo.body} YouTube publishes subscriber counts of 100K and more rounded to three digits, so this change is approximate.`,
+        }
+      : newFollowersInfo,
   };
 
   const noStreams =

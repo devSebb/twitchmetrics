@@ -366,6 +366,8 @@ export async function getFollowerGrowth(
  * figure is not in any file we receive.
  */
 const NEW_FOLLOWERS_PLATFORMS: Platform[] = ["twitch", "youtube"];
+/** YouTube rounds subscriber counts from here up (three significant digits). */
+export const YOUTUBE_ROUNDED_FROM = 100_000;
 /** How far before the period the starting reading may be. */
 const BASELINE_LOOKBACK_DAYS = 120;
 
@@ -418,7 +420,7 @@ export async function getNewFollowers(
     end: Date;
     partial: boolean;
   },
-): Promise<FollowerGain & { platform: Platform | null }> {
+): Promise<FollowerGain & { platform: Platform | null; approximate: boolean }> {
   const all = await loadChannels(
     prisma,
     input.creatorProfileId,
@@ -429,7 +431,8 @@ export async function getNewFollowers(
     : all.some((a) => a.platform === "youtube")
       ? "youtube"
       : null;
-  if (!platform) return { gain: null, since: null, platform: null };
+  if (!platform)
+    return { gain: null, since: null, platform: null, approximate: false };
   const startMs = input.start.getTime();
   const endMs = input.end.getTime();
   const readings = await loadReadings(
@@ -439,5 +442,13 @@ export async function getNewFollowers(
     startMs - BASELINE_LOOKBACK_DAYS * DAY_MS,
     endMs - DAY_MS,
   );
-  return { ...followerGain(readings, startMs, endMs, input.partial), platform };
+  // YouTube publishes counts of 100K+ rounded to three digits (19.3M, then
+  // 19.4M), so the gain moves in steps of thousands or more: AlArabiya
+  // "+100,000" (2026-12-04). Shown with "≈" and a note.
+  const latest = readings.reduce((max, r) => Math.max(max, r.count), 0);
+  return {
+    ...followerGain(readings, startMs, endMs, input.partial),
+    platform,
+    approximate: platform === "youtube" && latest >= YOUTUBE_ROUNDED_FROM,
+  };
 }

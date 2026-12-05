@@ -2,7 +2,8 @@ import Image from "next/image";
 import Link from "next/link";
 import { Container, ActionLink } from "@/components/ui/Editorial";
 import { CreatorPortrait } from "@/components/landing/CreatorPortrait";
-import { PlatformIcon, SyncStatus, InfoTip } from "@/components/shared";
+import { PlatformIcon, InfoTip } from "@/components/shared";
+import { formatUtcDay } from "@/lib/utils/format";
 import { getSafeImageSrc } from "@/lib/safeImage";
 import { CREATOR_HEADER_INFO } from "@/lib/constants/metric-info";
 import {
@@ -259,7 +260,13 @@ export function EditorialCreatorHeader({
           className={`${hero.mode === "none" ? stripGap : "mt-7"} flex flex-wrap items-center justify-between gap-x-6 gap-y-2`}
         >
           <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
-            <SyncStatus inverted lastSyncedAt={creator.lastSnapshotAt} />
+            {/* Like BI's creator header: the date the counts were last
+                updated, no "may be outdated" warning (2026-12-04). */}
+            <span className="text-xs text-white/75" suppressHydrationWarning>
+              {creator.lastSnapshotAt
+                ? `Socials last updated ${formatUtcDay(creator.lastSnapshotAt)}`
+                : "Socials not updated yet"}
+            </span>
             {hero.mode === "multi" && (
               <span className="text-xs text-white/70">
                 Followers across tracked accounts. Not a unique audience count.
