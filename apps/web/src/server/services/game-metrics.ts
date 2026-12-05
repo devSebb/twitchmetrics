@@ -19,11 +19,12 @@ const DAY_MS = 24 * 60 * 60 * 1000;
 const WEEK_MS = 7 * DAY_MS;
 
 /**
- * Game snapshots ran every 30 minutes until this day and hourly from it
- * (2026-12-04, to let the database sleep more: the 30-minute job alone kept
- * it awake ~10 h a day). Readings before it keep their 30 minutes.
+ * Game snapshots ran every 30 minutes until this moment and hourly from it
+ * (to let the database sleep more: the 30-minute job alone kept it awake
+ * ~10 h a day). The first hourly run was 2026-12-04 20:00 UTC (the last
+ * half-hour one 19:30). Readings before it keep their 30 minutes.
  */
-export const GAME_SNAPSHOT_HOURLY_FROM = Date.UTC(2026, 11, 5);
+export const GAME_SNAPSHOT_HOURLY_FROM = Date.UTC(2026, 11, 4, 20);
 
 /** How long a reading taken at `at` stands for when the next one is on time. */
 function readingInterval(at: Date): number {

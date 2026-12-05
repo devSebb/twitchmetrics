@@ -89,6 +89,44 @@ const CHECKS: Check[] = [
     },
   },
   {
+    key: "files_short",
+    title:
+      "Daily channel file days (newest 2, per platform) under 75 % of the previous week's median",
+    kind: "fail",
+    limit: 0,
+    fix: "Stream Hatchet sent a short file: check S3 for a re-sent one (sh-regenerated-files) and tell Stream Hatchet.",
+    // YouTube 2026-12-02 came 30-40 % short (52,689 rows against 84-90k) and
+    // passed every check, because the import's limits come from our own rows.
+    run: async ({ newestDay }) => {
+      const days = Array.from({ length: 9 }, (_, i) =>
+        new Date(newestDay.getTime() - i * DAY_MS).toISOString().slice(0, 10),
+      );
+      const rows = await prisma.$queryRaw<
+        { platform: string; date: Date; n: bigint }[]
+      >`
+        SELECT platform, date, count(*) AS n FROM "ShChannelDaily"
+        WHERE platform IN ('twitch', 'yt', 'kick') AND date = ANY(${days}::date[])
+        GROUP BY 1, 2`;
+      let short = 0;
+      for (const platform of ["twitch", "yt", "kick"]) {
+        const byDay = new Map(
+          rows
+            .filter((r) => r.platform === platform)
+            .map((r) => [r.date.toISOString().slice(0, 10), Number(r.n)]),
+        );
+        const week = days
+          .slice(2)
+          .map((d) => byDay.get(d) ?? 0)
+          .sort((a, b) => a - b);
+        const median = week[Math.floor(week.length / 2)] ?? 0;
+        for (const day of days.slice(0, 2)) {
+          if ((byDay.get(day) ?? 0) < 0.75 * median) short++;
+        }
+      }
+      return short;
+    },
+  },
+  {
     key: "twitch_count_off",
     title: "Twitch follower count more than 5 % off the daily file",
     kind: "fail",

@@ -33,7 +33,13 @@
  *   tsx workers/sh-contact-details.ts --work-dir <dir> --write [--fix-channels]
  */
 import { execFileSync } from "node:child_process";
-import { readFileSync, writeFileSync } from "node:fs";
+import {
+  closeSync,
+  openSync,
+  readFileSync,
+  writeFileSync,
+  writeSync,
+} from "node:fs";
 import { Prisma, PrismaClient, type Platform } from "@prisma/client";
 import { recomputeCreatorAggregatesMany } from "@twitchmetrics/core/creator-aggregates";
 
@@ -47,7 +53,19 @@ const WORK = workDirIndex >= 0 ? args[workDirIndex + 1] : undefined;
 if (!WORK) throw new Error("--work-dir is required");
 const BATCH = 1000;
 
-const prisma = new PrismaClient();
+// The direct host with one connection, like sh-twitch-followers.ts: the run
+// waits minutes on DuckDB between queries, and a pooled connection left idle
+// that long hung the first local run (2026-12-04).
+const directUrl = process.env.DIRECT_URL ?? process.env.DATABASE_URL;
+const prisma = directUrl
+  ? new PrismaClient({
+      datasources: {
+        db: {
+          url: `${directUrl}${directUrl.includes("?") ? "&" : "?"}connection_limit=1`,
+        },
+      },
+    })
+  : new PrismaClient();
 
 /** A dropped connection is retried (it happened on the first run). */
 async function withRetry<T>(fn: () => Promise<T>): Promise<T> {
@@ -184,12 +202,88 @@ const LANG_2: Record<string, string> = {
   tam: "ta",
   tel: "te",
   mar: "mr",
+  // Added 2026-12-05 (5,294 contacts had a code missing here). Codes that
+  // look like language-detection noise are left out on purpose: sun
+  // (Sundanese, 237,840 contacts, mostly without a country), war, min, che,
+  // ceb, und, zxx; and hbs (Serbo-Croatian), which Intl names "Serbian
+  // (Latin)" whatever the creator's country.
+  cmn: "zh",
+  yue: "zh",
+  aze: "az",
+  kaz: "kk",
+  swa: "sw",
+  uzb: "uz",
+  sqi: "sq",
+  alb: "sq",
+  pus: "ps",
+  mal: "ml",
+  pan: "pa",
+  pnb: "pa",
+  glg: "gl",
+  kir: "ky",
+  hye: "hy",
+  arm: "hy",
+  guj: "gu",
+  slv: "sl",
+  mkd: "mk",
+  mac: "mk",
+  mon: "mn",
+  jav: "jv",
+  nep: "ne",
+  kan: "kn",
+  kat: "ka",
+  geo: "ka",
+  som: "so",
+  afr: "af",
+  sin: "si",
+  tgk: "tg",
+  eus: "eu",
+  baq: "eu",
+  isl: "is",
+  ice: "is",
+  bel: "be",
+  khm: "km",
+  mya: "my",
+  bur: "my",
+  amh: "am",
+  cym: "cy",
+  wel: "cy",
+  gle: "ga",
+  mlt: "mt",
+  lao: "lo",
+  ltz: "lb",
+  fao: "fo",
+  kur: "ku",
+  tat: "tt",
+  bak: "ba",
+  ori: "or",
+  asm: "as",
+  zul: "zu",
+  hau: "ha",
+  yor: "yo",
+  kin: "rw",
+  tir: "ti",
+  wol: "wo",
+  lin: "ln",
+  mri: "mi",
+  bre: "br",
+  fry: "fy",
+  oci: "oc",
+  hat: "ht",
+  mlg: "mg",
+  lat: "la",
+  epo: "eo",
 };
 
+/** Written batch by batch: all ~3M accounts as one string came to 448M
+ * characters (2026-12-05), close to Node's 536.9M string limit. */
 async function exportAccounts(path: string) {
-  const lines = [
+  const fd = openSync(path, "w");
+  writeSync(
+    fd,
     "account_id,platform,user_id,username,profile_id,canonical,follower_count,other_count",
-  ];
+  );
+  let exported = 0;
   let cursor: string | null = null;
   for (;;) {
     const rows: {
@@ -212,26 +306,26 @@ async function exportAccounts(path: string) {
       ORDER BY a.id LIMIT 50000`),
     );
     if (rows.length === 0) break;
-    for (const r of rows) {
-      lines.push(
-        [
-          r.id,
-          r.platform,
-          r.platformUserId,
-          r.platformUsername,
-          r.creatorProfileId,
-          r.canonical,
-          r.followerCount ?? "",
-          r.otherChannelsFollowerCount ?? "",
-        ]
-          .map(csvCell)
-          .join(","),
-      );
-    }
+    const batch = rows.map((r) =>
+      [
+        r.id,
+        r.platform,
+        r.platformUserId,
+        r.platformUsername,
+        r.creatorProfileId,
+        r.canonical,
+        r.followerCount ?? "",
+        r.otherChannelsFollowerCount ?? "",
+      ]
+        .map(csvCell)
+        .join(","),
+    );
+    writeSync(fd, "\n" + batch.join("\n"));
+    exported += rows.length;
     cursor = rows[rows.length - 1]!.id;
   }
-  writeFileSync(path, lines.join("\n"));
-  log("Accounts exported", { rows: lines.length - 1 });
+  closeSync(fd);
+  log("Accounts exported", { rows: exported });
 }
 
 async function main() {
@@ -262,19 +356,31 @@ async function main() {
   ) TO '${WORK}/cd-handles.csv' (HEADER);`);
 
   // Profiles showing a small channel while the contact has a far bigger one.
+  // Candidates first, then where else the big channel sits (scanning every
+  // account per candidate took 23 minutes).
   duckdb(`COPY (
     WITH d AS (SELECT * FROM read_csv('${WORK}/cd-details.csv', header=true, all_varchar=true)),
     s AS (SELECT contact_id, platform, user_id, any_value(username) AS username, any_value(raw_url) AS raw_url, max(reach) AS reach FROM ${sp} WHERE contact_id IS NOT NULL GROUP BY 1, 2, 3),
     big AS (SELECT * FROM (SELECT s.*, row_number() OVER (PARTITION BY contact_id, platform ORDER BY reach DESC NULLS LAST) AS rk FROM s) WHERE rk = 1),
-    own AS (SELECT a.* FROM ${accounts} a WHERE a.profile_id = a.canonical)
-    SELECT own.account_id, own.canonical, own.platform, own.user_id AS shown_id, own.username AS shown_name,
-           own.follower_count AS shown_count, own.other_count, big.user_id AS big_id, big.username AS big_name,
-           big.raw_url AS big_url, big.reach AS big_reach,
-           (SELECT count(*) FROM ${accounts} x WHERE x.platform = big.platform AND x.user_id = big.user_id) AS big_held
-    FROM own JOIN d ON d.canonical = own.canonical
-    JOIN big ON big.contact_id = CAST(d.contact_id AS BIGINT) AND big.platform = own.platform
-    WHERE big.user_id <> own.user_id AND big.reach >= 100000
-      AND big.reach >= 10 * coalesce(TRY_CAST(own.follower_count AS BIGINT), 0)
+    own AS (SELECT a.* FROM ${accounts} a WHERE a.profile_id = a.canonical),
+    cand AS (
+      SELECT own.account_id, own.canonical, own.platform, own.user_id AS shown_id, own.username AS shown_name,
+             own.follower_count AS shown_count, own.other_count, big.user_id AS big_id, big.username AS big_name,
+             big.raw_url AS big_url, big.reach AS big_reach
+      FROM own JOIN d ON d.canonical = own.canonical
+      JOIN big ON big.contact_id = CAST(d.contact_id AS BIGINT) AND big.platform = own.platform
+      WHERE big.user_id <> own.user_id AND big.reach >= 100000
+        AND big.reach >= 10 * coalesce(TRY_CAST(own.follower_count AS BIGINT), 0)
+    ),
+    x AS (SELECT a.* FROM ${accounts} a JOIN (SELECT DISTINCT platform, big_id FROM cand) k ON k.platform = a.platform AND k.big_id = a.user_id)
+    SELECT cand.*,
+           (SELECT count(*) FROM x WHERE x.platform = cand.platform AND x.user_id = cand.big_id
+              AND x.canonical <> cand.canonical) AS big_held,
+           (SELECT any_value(x.account_id) FROM x WHERE x.platform = cand.platform AND x.user_id = cand.big_id
+              AND x.canonical = cand.canonical AND x.profile_id <> x.canonical) AS big_own_account,
+           (SELECT any_value(x.follower_count) FROM x WHERE x.platform = cand.platform AND x.user_id = cand.big_id
+              AND x.canonical = cand.canonical AND x.profile_id <> x.canonical) AS big_own_count
+    FROM cand
   ) TO '${WORK}/cd-channels.csv' (HEADER);`);
 
   const details = readCsv(`${WORK}/cd-details.csv`);
@@ -395,7 +501,12 @@ async function main() {
     const owner = await withRetry(() =>
       prisma.creatorProfile.findUnique({
         where: { id: c.canonical! },
-        select: { slug: true, displayName: true },
+        select: {
+          slug: true,
+          displayName: true,
+          listed: true,
+          mergedIntoId: true,
+        },
       }),
     );
     const norm = (s: string | null | undefined) =>
@@ -406,9 +517,16 @@ async function main() {
       norm(owner?.displayName),
     ].filter((n) => n.length >= 4);
     const named = ownNames.some((n) => big === n || big.includes(n));
-    if (Number(c.big_held) > 0)
+    // The big channel already on one of the creator's own merged copies
+    // (kreekcraft: @kreekcraft 17.4M on a stub, "Kreek" 679K on the header,
+    // 63 such cases on 2026-12-05) only swaps places: both channels already
+    // feed the creator's stats, so the "streamed" rule does not apply.
+    const onOwnCopy = Boolean(c.big_own_account);
+    if (!owner?.listed || owner.mergedIntoId)
+      reportOnly.push(`${line}: creator not listed`);
+    else if (Number(c.big_held) > 0)
       reportOnly.push(`${line}: big channel held by another profile`);
-    else if (streamed)
+    else if (streamed && !onOwnCopy)
       reportOnly.push(`${line}: shown channel streamed in the last 30 days`);
     else if (!named)
       reportOnly.push(`${line}: big channel does not carry the creator's name`);
@@ -504,27 +622,61 @@ async function main() {
           },
           select: { id: true },
         });
+        // The platform total (shown + other channels) stays the same; it
+        // now sits on the big channel.
         await tx.platformAccount.update({
           where: { id: c.account_id! },
+          data: { creatorProfileId: stub.id, otherChannelsFollowerCount: null },
+        });
+        // Follower readings are stored per profile and platform, so the
+        // small channel's go with it. Left behind, they were read as the big
+        // channel's history (2026-12-04 swaps: HasanAbi's YouTube chart
+        // jumped from 119 to 2.06M until 3,919 readings were moved).
+        const platform = c.platform as Platform;
+        await tx.metricSnapshot.updateMany({
+          where: { creatorProfileId: c.canonical!, platform },
           data: { creatorProfileId: stub.id },
         });
         const shownCount = Number(c.shown_count || 0);
-        const other = Math.max(
-          0,
-          Number(c.other_count || 0) + shownCount - Number(c.big_reach),
-        );
-        await tx.platformAccount.create({
-          data: {
-            creatorProfileId: c.canonical!,
-            platform: c.platform as Platform,
-            platformUserId: c.big_id!,
-            platformUsername: c.big_name || c.big_id!,
-            platformUrl: c.big_url || null,
-            followerCount: BigInt(c.big_reach!),
-            otherChannelsFollowerCount: BigInt(other),
-            lastSyncedAt: new Date(),
-          },
-        });
+        if (c.big_own_account) {
+          const bigAccount = await tx.platformAccount.findUniqueOrThrow({
+            where: { id: c.big_own_account },
+            select: { creatorProfileId: true },
+          });
+          await tx.metricSnapshot.updateMany({
+            where: { creatorProfileId: bigAccount.creatorProfileId, platform },
+            data: { creatorProfileId: c.canonical! },
+          });
+          // Keep its own count: it is refreshed from the platform, fresher
+          // than the export's reach.
+          const bigCount = Number(c.big_own_count || c.big_reach);
+          await tx.platformAccount.update({
+            where: { id: c.big_own_account },
+            data: {
+              creatorProfileId: c.canonical!,
+              otherChannelsFollowerCount: BigInt(
+                Math.max(0, Number(c.other_count || 0) + shownCount - bigCount),
+              ),
+            },
+          });
+        } else {
+          const other = Math.max(
+            0,
+            Number(c.other_count || 0) + shownCount - Number(c.big_reach),
+          );
+          await tx.platformAccount.create({
+            data: {
+              creatorProfileId: c.canonical!,
+              platform: c.platform as Platform,
+              platformUserId: c.big_id!,
+              platformUsername: c.big_name || c.big_id!,
+              platformUrl: c.big_url || null,
+              followerCount: BigInt(c.big_reach!),
+              otherChannelsFollowerCount: BigInt(other),
+              lastSyncedAt: new Date(),
+            },
+          });
+        }
       });
       touched.push(c.canonical!);
       log("Channel replaced", {

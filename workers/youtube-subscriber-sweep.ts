@@ -249,17 +249,35 @@ async function main() {
     }
     const batch = valid.slice(i, i + YOUTUBE_CHANNELS_PER_CALL);
 
-    let stats: Awaited<ReturnType<typeof fetchChannelsByIds>>;
-    try {
-      stats = await fetchChannelsByIds(batch.map((a) => a.platformUserId));
-    } catch (error) {
-      // Out of quota: stop cleanly, tomorrow's run carries on from here.
-      if (error instanceof AdapterError && error.code === "rate_limited") {
-        stoppedBy = "quota-exceeded";
+    let stats: Awaited<ReturnType<typeof fetchChannelsByIds>> | null = null;
+    // A YouTube 500 is retried; one that persists stops the sweep cleanly so
+    // the totals of the creators already updated are still recomputed below
+    // (2026-12-05: one 500 at channel 90,000 of 292,096 threw, left 21,025
+    // header totals out of date and failed the parity check).
+    for (let attempt = 1; stats === null; attempt++) {
+      try {
+        stats = await fetchChannelsByIds(batch.map((a) => a.platformUserId));
+      } catch (error) {
+        // Out of quota: stop cleanly, tomorrow's run carries on from here.
+        if (error instanceof AdapterError && error.code === "rate_limited") {
+          stoppedBy = "quota-exceeded";
+          break;
+        }
+        const retryable = error instanceof AdapterError && error.retryable;
+        if (retryable && attempt < 4) {
+          log("YouTube error, retrying", {
+            attempt,
+            error: (error as Error).message,
+          });
+          await new Promise((resolve) => setTimeout(resolve, attempt * 15_000));
+          continue;
+        }
+        stoppedBy = "youtube-error";
+        log("YouTube error, stopping", { error: (error as Error).message });
         break;
       }
-      throw error;
     }
+    if (stats === null) break;
     totals.units++;
 
     const observed = new Map<string, SweepObservation>();
@@ -314,6 +332,8 @@ async function main() {
     examples,
     notFoundExamples,
   });
+  // Show the run as failed (after the recompute above), so it is noticed.
+  if (stoppedBy === "youtube-error") process.exitCode = 1;
 }
 
 main()

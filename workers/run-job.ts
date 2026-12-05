@@ -267,7 +267,30 @@ async function fnJob() {
   }
 }
 
+/**
+ * Wake the database before the first real query. Neon sleeps when idle and
+ * a cold start can outlast Prisma's 5-second connect timeout: 17 hourly runs
+ * failed in 14 days on "Can't reach database server" before writing
+ * anything (2026-11-21..12-05), and left holes in the game charts.
+ */
+async function wakeDatabase() {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      await prisma.$queryRaw`SELECT 1`;
+      return;
+    } catch (error) {
+      const message = (error as Error).message;
+      if (attempt >= 5 || !/reach database server|P1001/i.test(message)) {
+        throw error;
+      }
+      log("database asleep, retrying", { attempt });
+      await new Promise((resolve) => setTimeout(resolve, attempt * 5_000));
+    }
+  }
+}
+
 async function main() {
+  if (WRITE) await wakeDatabase();
   if (job === "tier") return tierJob();
   if (job === "fn") return fnJob();
   throw new Error(`unknown job '${job ?? ""}'. Jobs: tier, fn`);

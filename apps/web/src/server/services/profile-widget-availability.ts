@@ -1,6 +1,7 @@
 import type { Platform, PrismaClient } from "@twitchmetrics/database";
 import { getGrowthPlatforms } from "@/lib/follower-growth";
 import type { ProfileDataAvailability } from "@/lib/profile-layout";
+import { getFollowerGrowth } from "@/server/services/follower-history";
 import { getPopularGames } from "@/server/services/popular-games";
 import {
   getStreamHatchetAccounts,
@@ -8,7 +9,8 @@ import {
 } from "@/server/services/streamhatchet-identity";
 import { getViewerHistory } from "@/server/services/viewer-history";
 
-const GROWTH_DEFAULT_PERIOD_DAYS = 30;
+/** The Follower Growth widget opens on 30 days. */
+const GROWTH_DEFAULT_PERIOD = "30d" as const;
 
 /**
  * Server-side "does this widget have data" checks for the widgets that load
@@ -146,19 +148,14 @@ async function hasFollowerGrowth(
     profile.primaryPlatform,
   );
   if (!platform) return false;
-  const since = new Date(
-    Date.now() - GROWTH_DEFAULT_PERIOD_DAYS * 24 * 60 * 60 * 1000,
-  );
-  // Same readings the widget draws: one without a follower count (Kick
-  // polls store viewers only) is not data for this card.
-  const snapshot = await prisma.metricSnapshot.findFirst({
-    where: {
-      creatorProfileId: profile.id,
-      platform,
-      snapshotAt: { gte: since },
-      followerCount: { not: null },
-    },
-    select: { id: true },
+  // The widget's own loader and opening view (first platform, 30 days). It
+  // reads Stream Hatchet's daily file as well as the stored points; checking
+  // the stored points alone hid the card on 290,331 of 360,167 active Twitch
+  // creators whose chart had data (2026-12-05).
+  const points = await getFollowerGrowth(prisma, {
+    creatorProfileId: profile.id,
+    platform,
+    period: GROWTH_DEFAULT_PERIOD,
   });
-  return snapshot !== null;
+  return points.length > 0;
 }

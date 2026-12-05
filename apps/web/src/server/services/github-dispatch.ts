@@ -133,9 +133,11 @@ export const DISPATCH_SLOTS = {
     workflow: "sh-follower-freshness.yml",
     inputs: { mode: "demographics" },
   },
-  // New Stream Hatchet channels into the catalog, listing, avatars.
+  // New Stream Hatchet channels into the catalog, listing, avatars. 10:00,
+  // after the daily import (05:30 to ~08:50): both run the activity pass,
+  // which shares fixed-name scratch tables (enrich-sh-profiles.ts).
   "sh-catalog": {
-    cron: "0 6 * * 0",
+    cron: "0 10 * * 0",
     workflow: "sh-follower-freshness.yml",
     inputs: { mode: "catalog-catchup" },
   },
