@@ -95,7 +95,9 @@ function log(msg: string, data?: unknown) {
         JSON.stringify(data, (_k, v) =>
           typeof v === "bigint" ? v.toString() : v,
         );
-  console.log(`[${new Date().toISOString()}] [sh-kick-followers] ${msg}${payload}`);
+  console.log(
+    `[${new Date().toISOString()}] [sh-kick-followers] ${msg}${payload}`,
+  );
 }
 
 const awsEnv = () =>
@@ -124,7 +126,10 @@ function latestSnapshot(): string {
   );
   const folders = out
     .split("\n")
-    .map((l) => l.trim().match(/PRE (sh-snapshot-export-\d{4}-\d{2}-\d{2})\//)?.[1])
+    .map(
+      (l) =>
+        l.trim().match(/PRE (sh-snapshot-export-\d{4}-\d{2}-\d{2})\//)?.[1],
+    )
     .filter((x): x is string => Boolean(x))
     .sort();
   const latest = folders.at(-1);
