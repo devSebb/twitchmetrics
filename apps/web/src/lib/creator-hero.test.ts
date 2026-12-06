@@ -253,6 +253,22 @@ describe("meta line", () => {
     expect(languageLabel(null)).toBeNull();
   });
 
+  it("names Stream Hatchet's non-ISO country values instead of printing them", () => {
+    expect(countryLabel("EN")).toBe("England");
+    expect(countryLabel("GB-WLS")).toBe("Wales");
+    expect(countryLabel("GB-EDH")).toBe("Scotland");
+    expect(countryLabel("PO")).toBe("Poland");
+    expect(countryLabel("SW")).toBe("Sweden");
+    expect(countryLabel("UK")).toBe("United Kingdom");
+    expect(countryLabel("ES-CT")).toBe("Spain");
+    // Stored truncated by an older writer; still the right country.
+    expect(countryLabel("Pe")).toBe("Peru");
+    expect(countryLabel("Eg")).toBe("Egypt");
+    expect(countryLabel("Peru")).toBe("Peru");
+    // No country has this code: say nothing rather than "QQ".
+    expect(countryLabel("QQ")).toBeNull();
+  });
+
   it("lists only the facts that exist", () => {
     expect(buildCreatorHero(creator([])).meta).toEqual([]);
     expect(

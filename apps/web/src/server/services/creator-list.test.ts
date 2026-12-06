@@ -209,6 +209,98 @@ describe("serving a stored list while it is recomputed", () => {
   });
 });
 
+describe("platform tab follower count", () => {
+  const creator = (
+    accounts: {
+      platform: string;
+      followerCount: bigint | null;
+      otherChannelsFollowerCount?: bigint | null;
+      subscriberCount?: bigint | null;
+    }[],
+  ) => ({
+    id: "kai",
+    displayName: "Kai Cenat",
+    slug: "kaicenat",
+    avatarUrl: null,
+    primaryPlatform: "twitch",
+    totalFollowers: 93_500_000n,
+    state: "unclaimed",
+    snapshotTier: "tier1",
+    lastStreamAt: null,
+    platformAccounts: accounts.map((a) => ({
+      platformUsername: "kaicenat",
+      otherChannelsFollowerCount: null,
+      subscriberCount: null,
+      ...a,
+    })),
+    growthRollups: [],
+  });
+
+  it("adds the creator's other channels, like the header cell", async () => {
+    mockQueries({ ids: ["kai"], total: 1 });
+    findMany.mockResolvedValueOnce([
+      creator([
+        {
+          platform: "youtube",
+          followerCount: 25_300_000n,
+          otherChannelsFollowerCount: 17_600_000n,
+        },
+      ]),
+    ] as never);
+
+    const result = await listPublicCreators(params({ platform: "youtube" }));
+
+    expect(result.data[0]?.displayFollowers).toBe("42900000");
+  });
+
+  it("keeps the channel's own count when no other channel is known", async () => {
+    mockQueries({ ids: ["kai"], total: 1 });
+    findMany.mockResolvedValueOnce([
+      creator([{ platform: "twitch", followerCount: 25_400_000n }]),
+    ] as never);
+
+    const result = await listPublicCreators(params({ platform: "twitch" }));
+
+    expect(result.data[0]?.displayFollowers).toBe("25400000");
+  });
+
+  it("falls back to subscriberCount, then 0, when nothing else is known", async () => {
+    mockQueries({ ids: ["kai"], total: 1 });
+    findMany.mockResolvedValueOnce([
+      creator([
+        { platform: "youtube", followerCount: null, subscriberCount: 7n },
+        { platform: "kick", followerCount: null },
+      ]),
+    ] as never);
+    const youtube = await listPublicCreators(params({ platform: "youtube" }));
+    expect(youtube.data[0]?.displayFollowers).toBe("7");
+
+    mockQueries({ ids: ["kai"], total: 1 });
+    findMany.mockResolvedValueOnce([
+      creator([{ platform: "kick", followerCount: null }]),
+    ] as never);
+    const kick = await listPublicCreators(params({ platform: "kick" }));
+    expect(kick.data[0]?.displayFollowers).toBe("0");
+  });
+
+  it("shows the stored total on the all-platforms list", async () => {
+    mockQueries({ ids: ["kai"], total: 1 });
+    findMany.mockResolvedValueOnce([
+      creator([
+        {
+          platform: "youtube",
+          followerCount: 25_300_000n,
+          otherChannelsFollowerCount: 17_600_000n,
+        },
+      ]),
+    ] as never);
+
+    const result = await listPublicCreators(params());
+
+    expect(result.data[0]?.displayFollowers).toBe("93500000");
+  });
+});
+
 describe("trending order", () => {
   const sqlText = (sql: { sql?: string }) => String(sql?.sql ?? "");
 

@@ -15,6 +15,7 @@ import {
   emptyStreamingStats,
 } from "@/server/services/creator-streaming-stats";
 import { creatorSearchSql } from "@/server/services/creator-search";
+import { platformFollowerCount } from "@/lib/platform-follower-count";
 import {
   getViewershipRankedIds,
   hasViewershipData,
@@ -136,7 +137,9 @@ function cappedMeta(total: number, page: number, limit: number) {
 
 function cacheKeyFor(params: CreatorListParams): string {
   return [
-    "creators:list:v8",
+    // v9 (2026-12-06): platform-tab counts include other channels; stored
+    // v8 lists would serve the old card figure for up to a day.
+    "creators:list:v9",
     `p${params.page}`,
     `l${params.limit}`,
     `s${params.sort}`,
@@ -467,6 +470,7 @@ async function queryPublicCreators(
           platform: true,
           platformUsername: true,
           followerCount: true,
+          otherChannelsFollowerCount: true,
           subscriberCount: true,
         },
       },
@@ -510,8 +514,14 @@ async function queryPublicCreators(
             (account) => account.platform === platform,
           )
         : undefined;
+      // Same figure as the header cell: the channel plus the creator's other
+      // channels on the platform, as BI adds them. The card used to show the
+      // channel alone, so 16,273 creators read lower on their platform tab
+      // than on their page (2026-12-05: kaicenat, westcol, theburntpeanut).
+      // The tab's order still follows the channel alone: that is what
+      // PlatformAccount_platform_audience_idx sorts by (see getOrderClause).
       const displayFollowers = platformAccount
-        ? (platformAccount.followerCount ??
+        ? (platformFollowerCount(platformAccount) ??
           platformAccount.subscriberCount ??
           0n)
         : creator.totalFollowers;
