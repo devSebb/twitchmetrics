@@ -1283,6 +1283,11 @@ model ShChannelDaily {
   /// Twitch followers / YouTube subscribers at the end of the day; null on
   /// Kick (not in the file, they come from the social-profiles export).
   followers BigInt?
+  /// Twitch followers at the start of the day (the file's start_followers),
+  /// null on YouTube and Kick. Stream Hatchet BI's New Followers for a day is
+  /// followers - startFollowers, 0 when either is null (matched 14/14 days and
+  /// 6/6 30-day totals, QA 2026-12-05).
+  startFollowers BigInt?
 
   primaryGameName String?
   gameNames       String[] @default([])

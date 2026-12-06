@@ -242,6 +242,7 @@ function channelSource(platform: ShPlatform, date: string): string {
     return `SELECT CAST(user_id AS VARCHAR) AS user_id, game, CAST(game_id AS VARCHAR) AS game_id,
         display_name, username, CAST(NULL AS VARCHAR) AS logo,
         CAST(end_followers AS BIGINT) AS followers,
+        CAST(start_followers AS BIGINT) AS start_followers,
         game_airtime_minutes, game_minutes_watched, game_max_viewers,
         viewership, languages, game_genres
       FROM read_parquet('${glob}')`;
@@ -252,6 +253,7 @@ function channelSource(platform: ShPlatform, date: string): string {
   if (platform === "yt") {
     return `SELECT user_id, game, game_id, display_name, CAST(NULL AS VARCHAR) AS username,
         CAST(logo AS VARCHAR) AS logo, TRY_CAST(subs AS BIGINT) AS followers,
+        CAST(NULL AS BIGINT) AS start_followers,
         CAST(game_airtime_minutes AS BIGINT) AS game_airtime_minutes,
         CAST(game_minutes_watched AS BIGINT) AS game_minutes_watched,
         CAST(game_max_viewers AS BIGINT) AS game_max_viewers,
@@ -261,6 +263,7 @@ function channelSource(platform: ShPlatform, date: string): string {
   }
   return `SELECT user_id, game, game_id, display_name, CAST(NULL AS VARCHAR) AS username,
       CAST(profile_pic AS VARCHAR) AS logo, CAST(NULL AS BIGINT) AS followers,
+      CAST(NULL AS BIGINT) AS start_followers,
       CAST(game_airtime_minutes AS BIGINT) AS game_airtime_minutes,
       CAST(game_minutes_watched AS BIGINT) AS game_minutes_watched,
       CAST(game_max_viewers AS BIGINT) AS game_max_viewers,
@@ -322,9 +325,15 @@ function buildDay(
       FROM held GROUP BY user_id, creator_profile_id, COALESCE(game, '')
     ) TO '${dir}/cg.json' (FORMAT json);
 
-    -- the channel's day: its games joined minute by minute
+    -- the channel's day: its games joined minute by minute. On YouTube every
+    -- game row carries the channel's whole series (all its streams added up)
+    -- for the minutes that game was live, so two games live at once repeat
+    -- the same value: max, not sum (2026-11-29 file: max equals the file's
+    -- own user_avg_viewers x user_airtime_minutes and user_max_viewers on
+    -- 15,094 of 15,094 multi-game channels; sum doubled 1,483 of them, e.g.
+    -- chloe-sims peak 98,396 vs BI 49.2K).
     CREATE TEMP TABLE m AS
-      SELECT user_id, p[1] AS ts, sum(p[2]) AS v
+      SELECT user_id, p[1] AS ts, ${platform === "yt" ? "max" : "sum"}(p[2]) AS v
       FROM (SELECT user_id, unnest(viewership) AS p FROM held)
       WHERE p[1] >= ${dayStart} AND p[1] < ${dayStart + 86400}
       GROUP BY 1, 2;
@@ -347,6 +356,9 @@ function buildDay(
       SELECT user_id, any_value(creator_profile_id) AS creator_profile_id,
              any_value(display_name) AS display_name, any_value(username) AS username,
              any_value(logo) AS logo, max(followers) AS followers,
+             -- Same on every game row of the channel's day (0 of 114,473
+             -- multi-game channels differ, 2026-11-30), like end_followers.
+             max(start_followers) AS start_followers,
              arg_max(game, game_minutes_watched) AS primary_game,
              list_distinct(list(game) FILTER (WHERE game IS NOT NULL AND game <> '')) AS games,
              list_distinct(flatten(list(languages))) AS languages
@@ -523,6 +535,7 @@ async function writeDay(
       username: string | null;
       logo: string | null;
       followers: number | null;
+      start_followers: number | null;
       primary_game: string | null;
       games: string[] | null;
       languages: string[] | null;
@@ -545,6 +558,9 @@ async function writeDay(
       peakViewers: r.peak == null ? null : Number(r.peak),
       peakViewersAt: epoch(r.peak_ts),
       followers: r.followers == null ? null : BigInt(r.followers),
+      // BI's New Followers for the day is followers - startFollowers (Twitch).
+      startFollowers:
+        r.start_followers == null ? null : BigInt(r.start_followers),
       primaryGameName: text(r.primary_game, 300),
       gameNames: (r.games ?? [])
         .map((g) => text(g, 300))
