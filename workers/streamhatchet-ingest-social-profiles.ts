@@ -38,7 +38,7 @@
  *   pnpm worker:streamhatchet-social -- --write --limit 500  # apply, capped to 500 contact groups
  *   pnpm worker:streamhatchet-social -- --write --skip-extract # resume: reuse local parquets, skip the S3 re-scan
  *
- *   pnpm worker:streamhatchet-social -- --social-links           # dry run: attach IG/TikTok/X links
+ *   pnpm worker:streamhatchet-social -- --social-links           # dry run: attach IG/TikTok/X/YouTube/Twitch/Kick links
  *   pnpm worker:streamhatchet-social -- --social-links --write   # apply link-only social accounts
  *
  *   pnpm worker:sh-refresh-followers                             # dry run: follower freshness sweep
@@ -66,24 +66,36 @@
  * (creator, network). Full-replacement source + keyed upsert = the first run
  * IS the backfill and every re-run is the refresh.
  *
+ *   pnpm worker:streamhatchet-social -- --merge-split-contacts           # dry run: plan only
+ *   pnpm worker:streamhatchet-social -- --merge-split-contacts --write   # merge + re-link
+ *
+ * --merge-split-contacts is the RECURRING one-creator-one-page mode (weekly,
+ * after --social-links): every contact whose channels, on any platform, sit
+ * on 2+ of our canonical profiles is merged onto one, with guards against
+ * contacts that hold someone else's account. See mergeSplitContacts().
+ *
  * Flags: --write --sample --snapshot <name> --limit <n> --work-dir <path>
  *        --aws-profile <name> --bio-max-len <n> --skip-extract --social-links
- *        --refresh-followers --demographics
+ *        --refresh-followers --demographics --merge-split-contacts
+ *        --backup <file> --pairs-file <csv>
  *
  * NOTE: --social-links needs a FRESH extract (all 6 platforms). Don't combine it
  * with --skip-extract against a parquet extracted before social platforms existed.
  */
 
 import { execFileSync } from "node:child_process";
+import { resolve } from "node:path";
 import {
   createReadStream,
   existsSync,
   mkdirSync,
+  readFileSync,
   writeFileSync,
 } from "node:fs";
 import { Prisma, prisma, type Platform } from "@twitchmetrics/database";
 import {
   ClaimLockedError,
+  followerEvidence,
   isClaimLocked,
   mergeProfiles,
   pickCanonical,
@@ -96,7 +108,10 @@ import {
   otherChannelsFollowers,
   type OtherChannelAssignments,
 } from "../apps/web/src/server/services/streamhatchet/other-channels";
-import { findStrangers } from "../apps/web/src/server/services/streamhatchet/contact-strangers";
+import {
+  findStrangers,
+  handlesOverlap,
+} from "../apps/web/src/server/services/streamhatchet/contact-strangers";
 
 const args = process.argv.slice(2);
 const BUCKET = "streamhatchet-social-profiles-data";
@@ -121,12 +136,27 @@ const SP_TYPES = Object.keys(TYPE_TO_PLATFORM);
 // stream, so a Twitch streamer's video channel (xQc's @xqcow, 2.51M) was
 // missing although Stream Hatchet's contact links it and BI shows it. A
 // creator who already has a YouTube account keeps it (never touched).
+//
+// Twitch and Kick joined 2026-12-06: the catalog only holds channels seen in
+// the session files, so a contact's Twitch channel that has not streamed
+// since was missing from the page and the header total while BI counts it
+// (sxb's shongxbong 1.74M, wilbur's wilbursoot 4.28M, egoistpati 81.8K;
+// 5,574 listed creators with a 1K+ one). A link row also makes the daily
+// import attach the channel's streams here, should it stream again. Only
+// channels of STREAMING_LINK_MIN followers or a STREAMING_LINK_SHARE of the
+// contact's largest account: Stream Hatchet files near-empty Kick
+// placeholders under big contacts (kaicenatliv 171, live-caseoh 71).
 const SOCIAL_LINK_PLATFORMS: Platform[] = [
   "instagram",
   "tiktok",
   "x",
   "youtube",
+  "twitch",
+  "kick",
 ];
+const STREAMING_LINK_PLATFORMS = new Set<string>(["twitch", "kick"]);
+const STREAMING_LINK_MIN = 1_000;
+const STREAMING_LINK_SHARE = 0.1;
 const DISCOVERY_SOURCE = "sh-social";
 
 type Config = {
@@ -163,6 +193,14 @@ type Config = {
   // Audience-demographics mode: upsert AudienceDemographics rows from the
   // contact_demographics table (DemographicsPro social-audience estimates).
   demographics: boolean;
+  // One-creator-one-page mode: merge profiles that share a contact.
+  mergeSplitContacts: boolean;
+  // Where --merge-split-contacts writes its backup (merged pairs with their
+  // IdentityLink ids, rows re-pointed). Default: in the work dir.
+  backupPath: string | null;
+  // With --merge-split-contacts: merge the pairs of this CSV instead of the
+  // contacts of the export (Kick channels held twice, see readKickPairs).
+  pairsFile: string | null;
 };
 
 function argValue(name: string): string | undefined {
@@ -204,6 +242,9 @@ function parseConfig(): Config {
       : null,
     refreshFollowers: args.includes("--refresh-followers"),
     demographics: args.includes("--demographics"),
+    mergeSplitContacts: args.includes("--merge-split-contacts"),
+    backupPath: argValue("--backup") ?? null,
+    pairsFile: argValue("--pairs-file") ?? null,
   };
 }
 
@@ -674,16 +715,21 @@ async function mergeWithRetry(
   contactId: number,
   canonicalId: string,
   otherId: string,
+  decidedBy = "sh-social-ingest",
+  link?: { signal: "handle_match"; evidence: Record<string, unknown> },
 ): Promise<Awaited<ReturnType<typeof mergeProfiles>>> {
   for (let attempt = 1; ; attempt++) {
     try {
       return await mergeProfiles({
         canonicalId,
         otherId,
-        signal: "contact_id",
+        signal: link?.signal ?? "contact_id",
         confidence: 1,
-        decidedBy: "sh-social-ingest",
-        evidence: { contactId, source: "streamhatchet-social-profiles" },
+        decidedBy,
+        evidence: link?.evidence ?? {
+          contactId,
+          source: "streamhatchet-social-profiles",
+        },
       });
     } catch (e) {
       if (!isRetryableDbError(e) || attempt > MERGE_MAX_RETRIES) throw e;
@@ -991,7 +1037,8 @@ function reachToBigInt(reach: number | null): bigint | null {
 }
 
 /**
- * Phase 4b (--social-links) — attach IG/TikTok/X link-only PlatformAccounts to
+ * Phase 4b (--social-links) — attach IG/TikTok/X/YouTube (and, for a channel
+ * of some size, Twitch/Kick) link-only PlatformAccounts to
  * already-matched creators. For each contact touching our catalog, take its best
  * (highest-reach) social profile per platform and upsert it onto the canonical
  * creator as a link-only account (handle + follower count, discoverySource set).
@@ -1105,8 +1152,18 @@ async function attachSocialLinks(
     const canonicalId = canonicalIds[0]!;
 
     const bestByPlatform = new Map<string, SocialLink>();
+    const contactMax = Math.max(0, ...members.map((m) => m.reach ?? 0));
     for (const m of members) {
       if (!socialSet.has(m.platform) || !m.user_id) continue;
+      if (STREAMING_LINK_PLATFORMS.has(m.platform)) {
+        const reach = m.reach ?? 0;
+        if (
+          reach <= 0 ||
+          (reach < STREAMING_LINK_MIN &&
+            reach < STREAMING_LINK_SHARE * contactMax)
+        )
+          continue;
+      }
       const prev = bestByPlatform.get(m.platform);
       if (!prev || (m.reach ?? 0) > (prev.reach ?? 0)) {
         bestByPlatform.set(m.platform, {
@@ -1148,11 +1205,13 @@ async function attachSocialLinks(
   let created = 0;
   let updated = 0;
   let skippedExisting = 0;
+  let skippedFresher = 0;
   let errors = 0;
   let processed = 0;
   let snapshotsPlanned = 0;
   let snapshotsCreated = 0;
   let youtubeLinksPlanned = 0;
+  let streamingLinksPlanned = 0;
   let otherChannelsChanged = 0;
   let otherChannelsSet = 0;
   const otherChannelsChanges: string[] = [
@@ -1168,8 +1227,10 @@ async function attachSocialLinks(
       const existing: {
         creatorProfileId: string;
         platform: Platform;
+        platformUserId: string;
         discoverySource: string | null;
         followerCount: bigint | null;
+        lastSyncedAt: Date | null;
       }[] = await withRetry(() =>
         prisma.platformAccount.findMany({
           where: {
@@ -1179,8 +1240,10 @@ async function attachSocialLinks(
           select: {
             creatorProfileId: true,
             platform: true,
+            platformUserId: true,
             discoverySource: true,
             followerCount: true,
+            lastSyncedAt: true,
           },
         }),
       );
@@ -1188,16 +1251,29 @@ async function attachSocialLinks(
       const existingSource = new Map<string, string | null>();
       // Pre-write counts of our own link accounts, to detect changes below.
       const previousCount = new Map<string, bigint | null>();
+      // Link accounts checked after this export, by channel. The daily YouTube
+      // sweep reads linked YouTube channels from the API since 2026-12-06
+      // (one-n-only-tv: export 156,000, YouTube 392,000), and this weekly run
+      // put the export's older figure back over it. Same rule as
+      // refresh-followers: an older export never replaces a newer check.
+      const checkedAfterExport = new Map<string, string>();
       for (const e of existing) {
         existingSource.set(
           key(e.creatorProfileId, e.platform),
           e.discoverySource,
         );
-        if (e.discoverySource === DISCOVERY_SOURCE)
+        if (e.discoverySource === DISCOVERY_SOURCE) {
           previousCount.set(
             key(e.creatorProfileId, e.platform),
             e.followerCount,
           );
+          if (e.lastSyncedAt && e.lastSyncedAt > syncedAt) {
+            checkedAfterExport.set(
+              key(e.creatorProfileId, e.platform),
+              e.platformUserId,
+            );
+          }
+        }
       }
 
       const toCreate: SocialAccountCreate[] = [];
@@ -1222,6 +1298,11 @@ async function attachSocialLinks(
               lastSyncedAt: syncedAt,
             });
           } else if (existingSource.get(k) === DISCOVERY_SOURCE) {
+            // Same channel, checked after the export: keep the newer count.
+            if (checkedAfterExport.get(k) === link.user_id) {
+              skippedFresher++;
+              continue;
+            }
             toUpdate.push({ canonicalId: t.canonicalId, link });
           } else {
             skippedExisting++; // real OAuth/tracked account — never touch
@@ -1231,6 +1312,9 @@ async function attachSocialLinks(
 
       youtubeLinksPlanned += toCreate.filter(
         (c) => c.platform === "youtube",
+      ).length;
+      streamingLinksPlanned += toCreate.filter((c) =>
+        STREAMING_LINK_PLATFORMS.has(c.platform),
       ).length;
 
       // Other channels per platform, on every account these creators hold
@@ -1301,7 +1385,11 @@ async function attachSocialLinks(
         updated += toUpdate.length;
         // Estimate only: ignores the "no history yet" seeding rule.
         snapshotsPlanned +=
-          toCreate.filter((c) => c.followerCount !== null).length +
+          toCreate.filter(
+            (c) =>
+              c.followerCount !== null &&
+              !STREAMING_LINK_PLATFORMS.has(c.platform),
+          ).length +
           toUpdate.filter((u) => {
             const next = reachToBigInt(u.link.reach);
             return (
@@ -1393,7 +1481,11 @@ async function attachSocialLinks(
           const hasHistory = new Set(
             withHistory.map((h) => key(h.creatorProfileId, h.platform)),
           );
+          // Twitch and Kick links get no export-dated points: a channel's
+          // history comes from the daily file when it streams, and the
+          // export's figure is months old (lulu_panzona 913 against 6,311).
           const toAccrue = written.filter((w) => {
+            if (STREAMING_LINK_PLATFORMS.has(w.platform)) return false;
             const k = key(w.creatorProfileId, w.platform);
             return (
               previousCount.get(k) !== w.followerCount || !hasHistory.has(k)
@@ -1447,10 +1539,12 @@ async function attachSocialLinks(
       created,
       updated,
       skippedExisting,
+      skippedFresher,
       errors,
       snapshotsPlanned,
       snapshotsCreated,
       youtubeLinksPlanned,
+      streamingLinksPlanned,
       otherChannelsChanged,
     });
   }
@@ -1466,10 +1560,12 @@ async function attachSocialLinks(
     created,
     updated,
     skippedExisting,
+    skippedFresher,
     errors,
     snapshotsPlanned,
     snapshotsCreated,
     youtubeLinksPlanned,
+    streamingLinksPlanned,
     otherChannelsChanged,
     otherChannelsSet,
   });
@@ -1592,6 +1688,10 @@ async function buildRefreshPlan(
         FROM read_parquet('${config.workDir}/sp.parquet')
         WHERE platform IN (${platformList})
           AND reach IS NOT NULL AND reach >= 0
+          -- Kick reach 0 is "not known" (52,668 of 52,726 "<user id>sh"
+          -- profiles, 2026-12-06), and workers/sh-kick-followers.ts fills
+          -- those channels from their channel-id profile: never write 0 back.
+          AND NOT (platform = 'kick' AND reach = 0)
         GROUP BY platform, user_id
       )
       SELECT a.id AS account_id, a.creator_profile_id, a.platform,
@@ -2190,6 +2290,973 @@ async function applyDemographics(
   });
 }
 
+// ─── Split-contacts merge mode ───────────────────────────────────────────────
+//
+// Stream Hatchet BI groups everything by contact: all of a contact's channels
+// show on one creator page, and its header total adds up every account it
+// lists. On 2026-12-05, 5,353 contacts had channels on 2+ of our canonical
+// profiles, 1,620 of them on 2+ listed ones: huahed's Twitch (212K) on
+// `huahed` and its Kick on `huahed-2`; asmongold-clips and
+// modder-clips-oficial listed as creators of their own; もえがみ's YouTube
+// listed, its TikTok (80.8K) on an unlisted profile. The merge+enrich mode
+// merged by contact once (July) and looks at Twitch, YouTube and Kick only,
+// so profiles minted since (the weekly Kick catch-up) stayed apart. This
+// mode looks at every platform and runs weekly, after --social-links.
+//
+// A contact sometimes holds someone else's account (identity check
+// 2026-12-05: about 100 profiles show another person's channel), so a pair
+// is left apart, and listed in split-contacts-plan.csv, when:
+//   - stale-link: the profile is in the contact only through a link this job
+//     attached, while its own channels sit under other contacts (a link from
+//     an older export). The membership is ignored.
+//   - claimed-both: two claimed profiles; their owners decide.
+//   - profile-in-two-contacts: a profile split under two contacts would join
+//     two groups into one.
+//   - no-name-overlap: the absorbed profile has SPLIT_FOREIGN_MIN+ followers
+//     and shares no name with the survivor (the "CRYPTO PALACE" contact
+//     holds a Baptist church and SFU's Faculty of Science).
+//   - brand-on-small-contact: the survivor is 1M+ and 100x the other, and the
+//     contact's name is only the smaller one's (the "Team Secret" contact
+//     holds a player's 2M channel).
+// The survivor is pickCanonical's (claimed first, then follower evidence),
+// as for every merge.
+//
+// After the merges: ShLiveMetric rows (the 7/30/90-day tiles read them by
+// profile) and RankingEntry rows of absorbed profiles move to the survivor
+// until the next import rebuilds them, "last streamed" takes the later of the
+// two, header totals are recomputed, and the social-links pass runs again for
+// the contacts concerned, so links and other channels land on the merged
+// profile. Merges are reversible (IdentityLink.reversal + unmergeProfiles):
+// the backup lists every pair with its link id.
+
+const SPLIT_JOB_TYPE = "split-contacts-merge";
+const SPLIT_DECIDED_BY = "sh-split-contacts";
+const SPLIT_FOREIGN_MIN = 10_000n;
+const SPLIT_BRAND_MIN = 1_000_000n;
+const SPLIT_BRAND_RATIO = 100n;
+
+type SplitAccount = {
+  platform: string;
+  username: string | null;
+  reach: number | null;
+  tracked: boolean;
+};
+type SplitMember = {
+  profile_id: string;
+  /** In the contact through a channel we track, not only a link. */
+  tracked: boolean;
+  accounts: SplitAccount[];
+  /** Contacts of the profile's tracked channels (null: none). */
+  tracked_contacts: number[] | null;
+  /** Every contact the profile's accounts are in. */
+  contacts: number[] | null;
+};
+type SplitGroup = {
+  contact_id: number;
+  name: string | null;
+  members: SplitMember[];
+  /** A pair from --pairs-file: not a contact, merged as a handle match. */
+  evidence?: Record<string, unknown>;
+};
+type SplitProfile = Omit<LiveProfile, "platformAccounts"> & {
+  slug: string;
+  displayName: string;
+  isActiveLast30d: boolean;
+  platformAccounts: (LiveProfile["platformAccounts"][number] & {
+    platformUsername: string;
+  })[];
+};
+type SplitDecision = {
+  contactId: number;
+  contactName: string | null;
+  action: "merge" | "skip" | "ignore";
+  reason: string;
+  canonical: SplitProfile | null;
+  other: SplitProfile;
+  otherAccounts: string;
+};
+type SplitMergeRecord = {
+  contactId: number;
+  contactName: string | null;
+  canonicalId: string;
+  canonicalSlug: string;
+  otherId: string;
+  otherSlug: string;
+  identityLinkId: string;
+  merged: boolean;
+  movedAccounts: number;
+  notMovedAccounts: string[];
+  movedStreamSessions: number;
+};
+
+const SPLIT_PROFILE_SELECT = {
+  id: true,
+  slug: true,
+  displayName: true,
+  state: true,
+  userId: true,
+  totalFollowers: true,
+  lastStreamAt: true,
+  isActiveLast30d: true,
+  listed: true,
+  mergedIntoId: true,
+  platformAccounts: {
+    select: {
+      id: true,
+      platform: true,
+      platformUserId: true,
+      platformUsername: true,
+      followerCount: true,
+      subscriberCount: true,
+      discoverySource: true,
+    },
+  },
+} as const;
+
+/** Every PlatformAccount on every platform, under its canonical profile. */
+async function exportAllAccounts(config: Config): Promise<string> {
+  const path = `${config.workDir}/split-accounts.csv`;
+  const pageSize = 50_000;
+  let cursor: string | null = null;
+  let total = 0;
+  const lines: string[] = ["platform,user_id,creator_profile_id,tracked"];
+  for (;;) {
+    const after = cursor;
+    const rows: {
+      id: string;
+      platform: Platform;
+      platformUserId: string;
+      discoverySource: string | null;
+      creatorProfile: { id: string; mergedIntoId: string | null };
+    }[] = await withRetry(() =>
+      prisma.platformAccount.findMany({
+        select: {
+          id: true,
+          platform: true,
+          platformUserId: true,
+          discoverySource: true,
+          creatorProfile: { select: { id: true, mergedIntoId: true } },
+        },
+        orderBy: { id: "asc" },
+        take: pageSize,
+        ...(after ? { skip: 1, cursor: { id: after } } : {}),
+      }),
+    );
+    if (rows.length === 0) break;
+    for (const r of rows) {
+      const uid = /[",\n]/.test(r.platformUserId)
+        ? `"${r.platformUserId.replace(/"/g, '""').replace(/\n/g, " ")}"`
+        : r.platformUserId;
+      lines.push(
+        `${r.platform},${uid},${canonicalProfileId(r.creatorProfile)},${r.discoverySource ? 0 : 1}`,
+      );
+    }
+    total += rows.length;
+    cursor = rows[rows.length - 1]!.id;
+    if (rows.length < pageSize) break;
+  }
+  writeFileSync(path, lines.join("\n"));
+  log("info", "Exported all PlatformAccounts", { rows: total });
+  return path;
+}
+
+/** DuckDB: contacts whose channels sit on 2+ canonical profiles. */
+async function buildSplitPlan(
+  config: Config,
+  accountsPath: string,
+): Promise<SplitGroup[]> {
+  const path = `${config.workDir}/split-plan.json`;
+  duckdb(
+    `SET temp_directory = '${config.workDir}/duckdb-tmp';
+    CREATE TEMP TABLE acc AS
+      SELECT platform, CAST(user_id AS VARCHAR) AS user_id,
+             creator_profile_id AS canon, (tracked = '1') AS tracked
+      FROM read_csv('${accountsPath}', header = true, all_varchar = true);
+    CREATE TEMP TABLE spm AS
+      SELECT sp.contact_id, sp.platform, sp.username, sp.reach, acc.canon, acc.tracked
+      FROM read_parquet('${config.workDir}/sp.parquet') sp
+      JOIN acc ON acc.platform = sp.platform AND acc.user_id = sp.user_id
+      WHERE sp.contact_id IS NOT NULL;
+    CREATE TEMP TABLE split AS
+      SELECT contact_id FROM spm GROUP BY 1 HAVING count(DISTINCT canon) >= 2;
+    CREATE TEMP TABLE m AS
+      SELECT contact_id, canon, bool_or(tracked) AS tracked,
+        list(struct_pack(platform := platform, username := username,
+                         reach := reach, tracked := tracked)) AS accounts
+      FROM spm WHERE contact_id IN (SELECT contact_id FROM split)
+      GROUP BY 1, 2;
+    CREATE TEMP TABLE tc AS
+      SELECT canon,
+        list(DISTINCT contact_id) AS contacts,
+        list(DISTINCT contact_id) FILTER (WHERE tracked) AS tracked_contacts
+      FROM spm WHERE canon IN (SELECT canon FROM m)
+      GROUP BY 1;
+    COPY (
+      SELECT m.contact_id, any_value(c.name) AS name,
+        list(struct_pack(profile_id := m.canon, tracked := m.tracked,
+          accounts := m.accounts, tracked_contacts := tc.tracked_contacts,
+          contacts := tc.contacts)) AS members
+      FROM m JOIN tc USING (canon)
+      LEFT JOIN (
+        SELECT contact_id, name FROM read_parquet('${config.workDir}/contacts.parquet')
+        WHERE contact_id IN (SELECT contact_id FROM split)
+      ) c USING (contact_id)
+      GROUP BY m.contact_id
+    ) TO '${path}' (FORMAT json);`,
+    config.awsProfile,
+  );
+  const groups: SplitGroup[] = [];
+  for await (const line of readLines(path)) {
+    if (line.trim()) groups.push(JSON.parse(line) as SplitGroup);
+  }
+  return groups;
+}
+
+function hasHandle(value: string | null | undefined): value is string {
+  return Boolean(value) && !/^UC[\w-]{22}$/.test(value as string);
+}
+
+/** A slug without the hash suffix the catalog adds when a name is taken. */
+function slugName(slug: string): string | null {
+  if (/^(youtube|twitch|kick)-[0-9a-f]{6,}$/.test(slug)) return null;
+  return slug.replace(/(-[0-9a-f]{6,})+$/, "");
+}
+
+const CJK =
+  /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
+
+/**
+ * handlesOverlap, also for names in other scripts: it compares a-z and 0-9
+ * only, so もえがみ, どぬく or 山田ハウス never matched themselves. Those
+ * match on containment or a shared run of 3 (CJK) or 4 letters.
+ */
+function namesOverlap(a: string, b: string): boolean {
+  if (handlesOverlap(a, b)) return true;
+  const fold = (v: string) =>
+    v
+      .normalize("NFKC")
+      .toLowerCase()
+      .replace(/[^\p{L}\p{N}]/gu, "");
+  const x = fold(a);
+  const y = fold(b);
+  if (!/[^a-z0-9]/.test(x + y)) return false; // Latin: compared above
+  const [short, long] = x.length <= y.length ? [x, y] : [y, x];
+  if (short.length < 2) return false;
+  if (long.includes(short)) return true;
+  const run = CJK.test(short) ? 3 : 4;
+  for (let i = 0; i + run <= short.length; i++) {
+    if (long.includes(short.slice(i, i + run))) return true;
+  }
+  return false;
+}
+
+/**
+ * The names a profile goes by. Its display name is left out when it is the
+ * contact's name: profiles are renamed to it (2026-12-06, "STOCK___XY" became
+ * "JORGITOO_TV"), and then every profile of a contact would match every
+ * other. The contact's name is weighed on its own in splitForeignReason.
+ */
+function splitNames(
+  profile: SplitProfile,
+  member: SplitMember,
+  contactName: string | null,
+): string[] {
+  const fold = (v: string | null) =>
+    (v ?? "").normalize("NFKC").trim().toLowerCase();
+  return [
+    contactName && fold(profile.displayName) === fold(contactName)
+      ? null
+      : profile.displayName,
+    slugName(profile.slug),
+    ...profile.platformAccounts.map((a) => a.platformUsername),
+    ...member.accounts.map((a) => a.username),
+  ].filter(hasHandle);
+}
+
+/** Why a pair looks like two different people, or null. */
+function splitForeignReason(
+  canonical: SplitProfile,
+  canonicalMember: SplitMember,
+  other: SplitProfile,
+  otherMember: SplitMember,
+  contactName: string | null,
+): string | null {
+  const own = splitNames(canonical, canonicalMember, contactName);
+  const theirs = splitNames(other, otherMember, contactName);
+  const shareName = own.some((a) => theirs.some((b) => namesOverlap(a, b)));
+  const nameOnCanonical =
+    hasHandle(contactName) && own.some((a) => namesOverlap(contactName, a));
+  const nameOnOther =
+    hasHandle(contactName) && theirs.some((b) => namesOverlap(contactName, b));
+  const canonicalSize = followerEvidence(canonical);
+  const otherSize = followerEvidence(other);
+  if (
+    !shareName &&
+    !(nameOnCanonical && nameOnOther) &&
+    otherSize >= SPLIT_FOREIGN_MIN
+  ) {
+    return "no-name-overlap";
+  }
+  if (
+    canonicalSize >= SPLIT_BRAND_MIN &&
+    canonicalSize > SPLIT_BRAND_RATIO * (otherSize > 0n ? otherSize : 1n) &&
+    nameOnOther &&
+    !nameOnCanonical
+  ) {
+    return "brand-on-small-contact";
+  }
+  return null;
+}
+
+function csvCell(value: unknown): string {
+  const s = value == null ? "" : String(value);
+  return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""').replace(/\n/g, " ")}"` : s;
+}
+
+/**
+ * Kick channels held twice (workers/sh-kick-followers.ts, 2026-12-06): 247
+ * Kick channels sat on two of our profiles under two ids, Stream Hatchet's
+ * "<user id>sh" key and Kick's channel id (coreanolocotv-263e… and
+ * coreano-loco, 132 with both listed). The two ids are filed under two
+ * different contacts, so the contact merge never joins them. Same channel:
+ * same username, and the profile picture URL carries the same user id.
+ * CSV columns used: sh_profile, sh_id, username, channel_id_profile,
+ * channel_id, channel_count (slugs and ids as that worker writes them).
+ */
+async function readKickPairs(path: string): Promise<SplitGroup[]> {
+  const lines = readFileSync(path, "utf8").trim().split("\n");
+  const header = lines[0]!.split(",");
+  const col = (row: string[], name: string) => row[header.indexOf(name)] ?? "";
+  const rows = lines.slice(1).map((l) => l.split(","));
+  const slugs = rows.flatMap((r) => [
+    col(r, "sh_profile"),
+    col(r, "channel_id_profile"),
+  ]);
+  const found: { id: string; slug: string; mergedIntoId: string | null }[] =
+    [];
+  for (let i = 0; i < slugs.length; i += READ_CHUNK) {
+    const chunk = slugs.slice(i, i + READ_CHUNK);
+    found.push(
+      ...(await withRetry(() =>
+        prisma.creatorProfile.findMany({
+          where: { slug: { in: chunk } },
+          select: { id: true, slug: true, mergedIntoId: true },
+        }),
+      )),
+    );
+  }
+  const idOf = new Map(found.map((p) => [p.slug, p.mergedIntoId ?? p.id]));
+  const groups: SplitGroup[] = [];
+  for (const r of rows) {
+    const a = idOf.get(col(r, "sh_profile"));
+    const b = idOf.get(col(r, "channel_id_profile"));
+    if (!a || !b || a === b) continue;
+    const username = col(r, "username") || null;
+    const reach = Number(col(r, "channel_count")) || null;
+    const member = (id: string): SplitMember => ({
+      profile_id: id,
+      tracked: true,
+      accounts: [{ platform: "kick", username, reach, tracked: true }],
+      tracked_contacts: null,
+      contacts: null,
+    });
+    groups.push({
+      contact_id: 0,
+      name: null,
+      members: [member(a), member(b)],
+      evidence: {
+        source: "kick-channel-held-twice",
+        username,
+        shId: col(r, "sh_id"),
+        kickChannelId: col(r, "channel_id"),
+      },
+    });
+  }
+  log("info", "Kick channels held twice read", {
+    rows: rows.length,
+    pairs: groups.length,
+  });
+  return groups;
+}
+
+async function mergeSplitContacts(
+  config: Config,
+  snapshot: string,
+): Promise<void> {
+  const startedAt = new Date();
+  let groups = config.pairsFile
+    ? await readKickPairs(config.pairsFile)
+    : await buildSplitPlan(config, await exportAllAccounts(config));
+  if (config.contactIds) {
+    const wanted = config.contactIds;
+    groups = groups.filter((g) => wanted.has(Number(g.contact_id)));
+  }
+
+  const ids = [
+    ...new Set(groups.flatMap((g) => g.members.map((m) => m.profile_id))),
+  ];
+  const profiles = new Map<string, SplitProfile>();
+  for (let i = 0; i < ids.length; i += READ_CHUNK) {
+    const chunk = ids.slice(i, i + READ_CHUNK);
+    const rows: SplitProfile[] = await withRetry(() =>
+      prisma.creatorProfile.findMany({
+        where: { id: { in: chunk } },
+        select: SPLIT_PROFILE_SELECT,
+      }),
+    );
+    for (const p of rows) profiles.set(p.id, p);
+  }
+
+  const accountsOf = (m: SplitMember) =>
+    m.accounts
+      .map((a) => `${a.platform}:${a.username ?? ""}:${a.reach ?? ""}`)
+      .join(" ");
+  const decisions: SplitDecision[] = [];
+  type Candidate = {
+    group: SplitGroup;
+    members: { member: SplitMember; profile: SplitProfile }[];
+  };
+  const candidates: Candidate[] = [];
+  for (const group of groups) {
+    const members: Candidate["members"] = [];
+    for (const member of group.members) {
+      const profile = profiles.get(member.profile_id);
+      if (!profile || profile.mergedIntoId) continue; // merged since the export
+      if (
+        !member.tracked &&
+        member.tracked_contacts &&
+        member.tracked_contacts.length > 0 &&
+        !member.tracked_contacts.includes(Number(group.contact_id))
+      ) {
+        decisions.push({
+          contactId: group.contact_id,
+          contactName: group.name,
+          action: "ignore",
+          reason: "stale-link",
+          canonical: null,
+          other: profile,
+          otherAccounts: accountsOf(member),
+        });
+        continue;
+      }
+      members.push({ member, profile });
+    }
+    if (members.length < 2) continue;
+    if (members.filter((m) => isClaimLocked(m.profile)).length >= 2) {
+      for (const m of members) {
+        decisions.push({
+          contactId: group.contact_id,
+          contactName: group.name,
+          action: "skip",
+          reason: "claimed-both",
+          canonical: null,
+          other: m.profile,
+          otherAccounts: accountsOf(m.member),
+        });
+      }
+      continue;
+    }
+    candidates.push({ group, members });
+  }
+  const groupsOfProfile = new Map<string, number>();
+  for (const c of candidates) {
+    for (const m of c.members) {
+      groupsOfProfile.set(
+        m.profile.id,
+        (groupsOfProfile.get(m.profile.id) ?? 0) + 1,
+      );
+    }
+  }
+
+  type MergePlan = {
+    group: SplitGroup;
+    canonical: SplitProfile;
+    others: SplitProfile[];
+    /** Every contact of the profiles involved, for the re-link pass. */
+    contacts: number[];
+  };
+  const plans: MergePlan[] = [];
+  for (const c of candidates) {
+    let canonical = c.members[0]!;
+    for (const m of c.members.slice(1)) {
+      if (pickCanonical(canonical.profile, m.profile).canonical.id === m.profile.id)
+        canonical = m;
+    }
+    const shared = c.members.some(
+      (m) => (groupsOfProfile.get(m.profile.id) ?? 0) > 1,
+    );
+    const others: SplitProfile[] = [];
+    for (const m of c.members) {
+      if (m.profile.id === canonical.profile.id) continue;
+      const reason = shared
+        ? "profile-in-two-contacts"
+        : splitForeignReason(
+            canonical.profile,
+            canonical.member,
+            m.profile,
+            m.member,
+            c.group.name,
+          );
+      decisions.push({
+        contactId: c.group.contact_id,
+        contactName: c.group.name,
+        action: reason ? "skip" : "merge",
+        reason: reason ?? "",
+        canonical: canonical.profile,
+        other: m.profile,
+        otherAccounts: accountsOf(m.member),
+      });
+      if (!reason) others.push(m.profile);
+    }
+    if (others.length > 0) {
+      plans.push({
+        group: c.group,
+        canonical: canonical.profile,
+        others,
+        contacts: [
+          ...new Set(
+            c.members.flatMap((m) => (m.member.contacts ?? []).map(Number)),
+          ),
+        ],
+      });
+    }
+  }
+  const applied = config.limit ? plans.slice(0, config.limit) : plans;
+
+  const planPath = `${config.workDir}/split-contacts-plan.csv`;
+  writeFileSync(
+    planPath,
+    [
+      "contact_id,contact_name,action,reason,canonical_id,canonical_slug,canonical_name,canonical_listed,canonical_evidence,other_id,other_slug,other_name,other_listed,other_evidence,other_accounts_in_contact",
+      ...decisions.map((d) =>
+        [
+          d.contactId,
+          d.contactName,
+          d.action,
+          d.reason,
+          d.canonical?.id,
+          d.canonical?.slug,
+          d.canonical?.displayName,
+          d.canonical?.listed,
+          d.canonical ? followerEvidence(d.canonical) : "",
+          d.other.id,
+          d.other.slug,
+          d.other.displayName,
+          d.other.listed,
+          followerEvidence(d.other),
+          d.otherAccounts,
+        ]
+          .map(csvCell)
+          .join(","),
+      ),
+    ].join("\n"),
+  );
+  const reasons: Record<string, number> = {};
+  for (const d of decisions) {
+    const k = `${d.action}${d.reason ? `:${d.reason}` : ""}`;
+    reasons[k] = (reasons[k] ?? 0) + 1;
+  }
+  const listedSplit = groups.filter(
+    (g) =>
+      g.members.filter((m) => profiles.get(m.profile_id)?.listed).length >= 2,
+  ).length;
+  log("info", "Split-contacts plan built", {
+    splitContacts: groups.length,
+    splitListedContacts: listedSplit,
+    mergeGroups: plans.length,
+    applying: applied.length,
+    pairs: reasons,
+    file: planPath,
+  });
+
+  if (!config.write) return;
+
+  // ---- Merges (groups are disjoint: profile-in-two-contacts is skipped) ----
+  const backupPath =
+    config.backupPath ??
+    `${config.workDir}/split-contacts-backup-${startedAt.toISOString().replace(/[:.]/g, "-")}.json`;
+  const backup: {
+    snapshot: string;
+    startedAt: string;
+    profilesBefore: {
+      id: string;
+      slug: string;
+      listed: boolean;
+      lastStreamAt: Date | null;
+      isActiveLast30d: boolean;
+      totalFollowers: string;
+    }[];
+    merges: SplitMergeRecord[];
+    errors: { contactId: number; otherId: string; error: string }[];
+    liveMetricMoved: { id: string; from: string; to: string }[];
+    liveMetricDeleted: unknown[];
+    rankingMoved: { id: string; from: string; to: string }[];
+  } = {
+    snapshot,
+    startedAt: startedAt.toISOString(),
+    profilesBefore: applied.flatMap((p) =>
+      [p.canonical, ...p.others].map((x) => ({
+        id: x.id,
+        slug: x.slug,
+        listed: x.listed,
+        lastStreamAt: x.lastStreamAt,
+        isActiveLast30d: x.isActiveLast30d,
+        totalFollowers: x.totalFollowers.toString(),
+      })),
+    ),
+    merges: [],
+    errors: [],
+    liveMetricMoved: [],
+    liveMetricDeleted: [],
+    rankingMoved: [],
+  };
+  const saveBackup = () =>
+    writeFileSync(
+      backupPath,
+      JSON.stringify(backup, (_k, v) =>
+        typeof v === "bigint" ? v.toString() : v,
+      ),
+    );
+  saveBackup();
+
+  let done = 0;
+  await runLimited(applied, MERGE_CONCURRENCY, async (plan) => {
+    for (const other of plan.others) {
+      try {
+        const res = await mergeWithRetry(
+          plan.group.contact_id,
+          plan.canonical.id,
+          other.id,
+          SPLIT_DECIDED_BY,
+          plan.group.evidence
+            ? { signal: "handle_match", evidence: plan.group.evidence }
+            : undefined,
+        );
+        backup.merges.push({
+          contactId: plan.group.contact_id,
+          contactName: plan.group.name,
+          canonicalId: plan.canonical.id,
+          canonicalSlug: plan.canonical.slug,
+          otherId: other.id,
+          otherSlug: other.slug,
+          identityLinkId: res.identityLinkId,
+          merged: res.merged,
+          movedAccounts: res.movedAccounts,
+          notMovedAccounts: res.notMovedAccounts,
+          movedStreamSessions: res.movedStreamSessions,
+        });
+      } catch (err) {
+        backup.errors.push({
+          contactId: plan.group.contact_id,
+          otherId: other.id,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+    if (++done % 250 === 0) {
+      saveBackup();
+      log("info", "Split merge progress", {
+        groups: done,
+        total: applied.length,
+        merged: backup.merges.length,
+        errors: backup.errors.length,
+      });
+    }
+  });
+  saveBackup();
+  const merged = backup.merges.filter((m) => m.merged);
+  const canonicalOf = new Map(merged.map((m) => [m.otherId, m.canonicalId]));
+  const absorbedIds = [...canonicalOf.keys()];
+  const canonicalIds = [...new Set(canonicalOf.values())];
+  log("info", "Split merges done", {
+    merged: merged.length,
+    errors: backup.errors.length,
+    examples: backup.errors.slice(0, 5),
+  });
+
+  // ---- "Last streamed": the later of the two (the daily import keeps it) ----
+  for (let i = 0; i < merged.length; i += UPDATE_BATCH) {
+    const tuples = Prisma.join(
+      merged
+        .slice(i, i + UPDATE_BATCH)
+        .map((m) => Prisma.sql`(${m.canonicalId}::uuid, ${m.otherId}::uuid)`),
+    );
+    await withRetry(() =>
+      prisma.$executeRaw(Prisma.sql`
+        UPDATE "CreatorProfile" AS c
+        SET "lastStreamAt" = GREATEST(c."lastStreamAt", v.last),
+            "isActiveLast30d" = c."isActiveLast30d" OR v.active
+        FROM (
+          SELECT x.cid, max(o."lastStreamAt") AS last, bool_or(o."isActiveLast30d") AS active
+          FROM (VALUES ${tuples}) AS x(cid, oid)
+          JOIN "CreatorProfile" o ON o.id = x.oid
+          GROUP BY x.cid
+        ) AS v
+        WHERE c.id = v.cid`),
+    );
+  }
+
+  // ---- 7/30/90-day rows: channel rows follow the channel, one creator row ----
+  for (let i = 0; i < absorbedIds.length; i += TOUCH_BATCH) {
+    const chunk = absorbedIds.slice(i, i + TOUCH_BATCH);
+    const rows = await withRetry(() =>
+      prisma.shLiveMetric.findMany({
+        where: { creatorProfileId: { in: chunk } },
+        select: { id: true, creatorProfileId: true },
+      }),
+    );
+    for (const r of rows) {
+      backup.liveMetricMoved.push({
+        id: r.id,
+        from: r.creatorProfileId,
+        to: canonicalOf.get(r.creatorProfileId)!,
+      });
+    }
+  }
+  for (let i = 0; i < backup.liveMetricMoved.length; i += UPDATE_BATCH) {
+    const tuples = Prisma.join(
+      backup.liveMetricMoved
+        .slice(i, i + UPDATE_BATCH)
+        .map((r) => Prisma.sql`(${r.id}::uuid, ${r.to}::uuid)`),
+    );
+    await withRetry(() =>
+      prisma.$executeRaw(Prisma.sql`
+        UPDATE "ShLiveMetric" AS m SET "creatorProfileId" = v.cid
+        FROM (VALUES ${tuples}) AS v(id, cid) WHERE m.id = v.id`),
+    );
+  }
+  // A survivor may now hold two creator rows (its own contact's and the
+  // absorbed one's). Keep the one the import would: most of the contact's
+  // watch time on the profile, then the bigger contact, then the lower id.
+  const touched = [
+    ...new Set(backup.liveMetricMoved.map((r) => r.to)),
+  ];
+  for (let i = 0; i < touched.length; i += TOUCH_BATCH) {
+    const chunk = touched.slice(i, i + TOUCH_BATCH);
+    const rows = await withRetry(() =>
+      prisma.shLiveMetric.findMany({
+        where: { creatorProfileId: { in: chunk } },
+      }),
+    );
+    const byProfileDate = new Map<string, typeof rows>();
+    for (const r of rows) {
+      if (r.level !== "creator") continue;
+      const k = `${r.creatorProfileId}|${r.date.toISOString()}`;
+      byProfileDate.set(k, [...(byProfileDate.get(k) ?? []), r]);
+    }
+    const deleteIds: string[] = [];
+    for (const [k, creatorRows] of byProfileDate) {
+      if (creatorRows.length < 2) continue;
+      const own = (contactId: bigint) =>
+        rows
+          .filter(
+            (r) =>
+              r.level === "channel" &&
+              r.contactId === contactId &&
+              `${r.creatorProfileId}|${r.date.toISOString()}` === k,
+          )
+          .reduce((n, r) => n + r.hoursWatched90d, 0);
+      const ranked = [...creatorRows].sort(
+        (a, b) =>
+          own(b.contactId) - own(a.contactId) ||
+          b.hoursWatched90d - a.hoursWatched90d ||
+          (a.contactId < b.contactId ? -1 : 1),
+      );
+      for (const loser of ranked.slice(1)) {
+        backup.liveMetricDeleted.push(loser);
+        deleteIds.push(loser.id);
+      }
+    }
+    if (deleteIds.length > 0) {
+      saveBackup();
+      await withRetry(() =>
+        prisma.shLiveMetric.deleteMany({ where: { id: { in: deleteIds } } }),
+      );
+    }
+  }
+  saveBackup();
+
+  // ---- Rankings: an absorbed profile's place goes to the survivor where the
+  // survivor has none in that ranking (merged profiles drop out of the page). --
+  type RankRow = {
+    id: string;
+    kind: string;
+    scope: string;
+    metric: string;
+    gameSlug: string;
+    windowDays: number;
+    windowEnd: Date;
+    rank: number;
+    creatorProfileId: string | null;
+  };
+  const rankSelect = {
+    id: true,
+    kind: true,
+    scope: true,
+    metric: true,
+    gameSlug: true,
+    windowDays: true,
+    windowEnd: true,
+    rank: true,
+    creatorProfileId: true,
+  } as const;
+  const rankKey = (r: RankRow, profileId: string) =>
+    `${profileId}|${r.kind}|${r.scope}|${r.metric}|${r.gameSlug}|${r.windowDays}|${r.windowEnd.toISOString()}`;
+  const absorbedEntries: RankRow[] = [];
+  const takenKeys = new Set<string>();
+  for (let i = 0; i < absorbedIds.length; i += TOUCH_BATCH) {
+    const chunk = absorbedIds.slice(i, i + TOUCH_BATCH);
+    absorbedEntries.push(
+      ...(await withRetry(() =>
+        prisma.rankingEntry.findMany({
+          where: { creatorProfileId: { in: chunk } },
+          select: rankSelect,
+        }),
+      )),
+    );
+  }
+  for (let i = 0; i < canonicalIds.length; i += TOUCH_BATCH) {
+    const chunk = canonicalIds.slice(i, i + TOUCH_BATCH);
+    const rows: RankRow[] = await withRetry(() =>
+      prisma.rankingEntry.findMany({
+        where: { creatorProfileId: { in: chunk } },
+        select: rankSelect,
+      }),
+    );
+    for (const r of rows) takenKeys.add(rankKey(r, r.creatorProfileId!));
+  }
+  absorbedEntries.sort((a, b) => a.rank - b.rank);
+  for (const r of absorbedEntries) {
+    const to = canonicalOf.get(r.creatorProfileId!)!;
+    const k = rankKey(r, to);
+    if (takenKeys.has(k)) continue;
+    takenKeys.add(k);
+    backup.rankingMoved.push({ id: r.id, from: r.creatorProfileId!, to });
+  }
+  saveBackup();
+  for (let i = 0; i < backup.rankingMoved.length; i += UPDATE_BATCH) {
+    const tuples = Prisma.join(
+      backup.rankingMoved
+        .slice(i, i + UPDATE_BATCH)
+        .map((r) => Prisma.sql`(${r.id}::uuid, ${r.to}::uuid)`),
+    );
+    await withRetry(() =>
+      prisma.$executeRaw(Prisma.sql`
+        UPDATE "RankingEntry" AS e SET "creatorProfileId" = v.cid
+        FROM (VALUES ${tuples}) AS v(id, cid) WHERE e.id = v.id`),
+    );
+  }
+
+  // ---- Header totals of the survivors ----
+  for (let i = 0; i < canonicalIds.length; i += READ_CHUNK) {
+    const chunk = canonicalIds.slice(i, i + READ_CHUNK);
+    await withRetry(() => recomputeCreatorAggregatesMany(chunk));
+  }
+  log("info", "Split follow-ups done", {
+    liveMetricMoved: backup.liveMetricMoved.length,
+    liveMetricDeleted: backup.liveMetricDeleted.length,
+    rankingMoved: backup.rankingMoved.length,
+    totalsRecomputed: canonicalIds.length,
+    backup: backupPath,
+  });
+
+  // ---- Links and other channels for the contacts concerned ----
+  const mergedContacts = new Set(merged.map((m) => Number(m.contactId)));
+  const relink = new Set<number>();
+  for (const p of applied) {
+    if (!mergedContacts.has(Number(p.group.contact_id))) continue;
+    for (const c of p.contacts) relink.add(c);
+  }
+  if (relink.size > 0) {
+    await exportOurAccounts(config);
+    const plan = (await buildPlan(config)).filter((g) =>
+      relink.has(Number(g.contact_id)),
+    );
+    log("info", "Re-linking the merged contacts", {
+      contacts: relink.size,
+      found: plan.length,
+    });
+    await attachSocialLinks(plan, { ...config, limit: null }, snapshot);
+  }
+
+  // ---- What is still split, for the nightly parity check ----
+  const mergedOthers = new Set(absorbedIds);
+  let remainingListed = 0;
+  for (const g of groups) {
+    const survivors = new Map<string, boolean>();
+    for (const m of g.members) {
+      const p = profiles.get(m.profile_id);
+      if (!p || p.mergedIntoId) continue;
+      if (
+        !m.tracked &&
+        m.tracked_contacts &&
+        m.tracked_contacts.length > 0 &&
+        !m.tracked_contacts.includes(Number(g.contact_id))
+      )
+        continue;
+      const id = mergedOthers.has(p.id) ? canonicalOf.get(p.id)! : p.id;
+      survivors.set(id, (survivors.get(id) ?? false) || p.listed);
+    }
+    if ([...survivors.values()].filter(Boolean).length >= 2) remainingListed++;
+  }
+  // A run limited to some contacts says nothing about the rest: only a full
+  // run feeds the parity check.
+  if (config.contactIds || config.limit || config.pairsFile) {
+    log("info", "Split-contacts merge complete (partial run, not recorded)", {
+      merged: merged.length,
+      errors: backup.errors.length,
+      backup: backupPath,
+    });
+    return;
+  }
+  const skippedTop = decisions
+    .filter((d) => d.action === "skip")
+    .sort((a, b) =>
+      followerEvidence(b.other) > followerEvidence(a.other) ? 1 : -1,
+    )
+    .slice(0, 20)
+    .map(
+      (d) =>
+        `${d.contactId} ${d.reason}: ${d.canonical?.slug ?? "-"} / ${d.other.slug}`,
+    );
+  await prisma.ingestionRun.create({
+    data: {
+      domain: "identity",
+      scope: "contacts",
+      jobType: SPLIT_JOB_TYPE,
+      status: backup.errors.length === 0 ? "success" : "failed",
+      startedAt,
+      finishedAt: new Date(),
+      recordsScanned: groups.length,
+      recordsWritten: merged.length,
+      recordsSkipped: decisions.filter((d) => d.action !== "merge").length,
+      recordsFailed: backup.errors.length,
+      errorSummary: backup.errors.length
+        ? backup.errors
+            .slice(0, 20)
+            .map((e) => `${e.contactId} ${e.otherId}: ${e.error}`)
+            .join("\n")
+            .slice(0, 2000)
+        : null,
+      metadata: {
+        snapshot,
+        splitContacts: groups.length,
+        splitListedContacts: listedSplit,
+        mergedPairs: merged.length,
+        pairs: reasons,
+        remainingListedContacts: remainingListed,
+        skippedTop,
+      },
+    },
+  });
+  log("info", "Split-contacts merge complete", {
+    merged: merged.length,
+    errors: backup.errors.length,
+    remainingListedContacts: remainingListed,
+    backup: backupPath,
+  });
+}
+
 async function main() {
   const config = parseConfig();
   if (!existsSync(config.workDir))
@@ -2199,10 +3266,11 @@ async function main() {
     config.socialLinks,
     config.refreshFollowers,
     config.demographics,
+    config.mergeSplitContacts,
   ].filter(Boolean).length;
   if (modeFlags > 1) {
     throw new Error(
-      "--social-links, --refresh-followers and --demographics are separate runs — pass one at a time.",
+      "--social-links, --refresh-followers, --demographics and --merge-split-contacts are separate runs — pass one at a time.",
     );
   }
 
@@ -2215,7 +3283,9 @@ async function main() {
         ? "social-links"
         : config.demographics
           ? "demographics"
-          : "merge+enrich",
+          : config.mergeSplitContacts
+            ? "merge-split-contacts"
+            : "merge+enrich",
     write: config.write,
     sample: config.sample,
     limit: config.limit,
@@ -2296,6 +3366,24 @@ async function main() {
     extractSocialProfiles(config, snapshot);
     extractContacts(config, snapshot);
   }
+  if (config.mergeSplitContacts) {
+    // DuckDB spills to a .tmp folder in the working directory; keep it in
+    // the work dir, not the repo.
+    const backupPath = config.backupPath ? resolve(config.backupPath) : null;
+    const pairsFile = config.pairsFile ? resolve(config.pairsFile) : null;
+    const workDir = resolve(config.workDir);
+    process.chdir(workDir);
+    await mergeSplitContacts(
+      { ...config, workDir, backupPath, pairsFile },
+      snapshot,
+    );
+    if (!config.write) {
+      log("info", "Dry run complete — pass --write to apply.");
+    }
+    await prisma.$disconnect();
+    return;
+  }
+
   await exportOurAccounts(config);
   let plan = await buildPlan(config);
   if (config.contactIds) {

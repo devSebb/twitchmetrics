@@ -5,8 +5,10 @@
 # Neon — on a schedule. Jobs:
 #   - refresh-followers: weekly. Joins the latest daily S3 export's reach
 #     against the twitch/youtube/kick accounts the API tier crons never touch.
-#   - social-links:      weekly. Re-attaches/refreshes IG/TikTok/X link-only
-#     accounts (handle + follower count) from the same export.
+#   - social-links:      weekly. Re-attaches/refreshes IG/TikTok/X/YouTube (and
+#     Twitch/Kick channels we do not track) link-only accounts (handle +
+#     follower count) from the same export, then merges
+#     profiles that hold channels of the same contact (one creator = one page).
 #   - demographics:      weekly. Upserts AudienceDemographics rows (audience
 #     age/gender/country/income estimates per social network) from the
 #     contact_demographics table of the same export.
@@ -101,6 +103,21 @@ jobs:
           npx tsx workers/streamhatchet-ingest-social-profiles.ts
           --refresh-followers --write
           --work-dir ${{ runner.temp }}/sh-social
+      # Kick channels Stream Hatchet keys as "<user id>sh" have reach 0 under
+      # that id; the export's profile under Kick's channel id has the count
+      # (juansguarnizo 79,652; ~630 channels on 2026-12-06). Reuses the
+      # export the step above downloaded.
+      - name: Kick followers held under the channel id
+        timeout-minutes: 30
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          DIRECT_URL: ${{ secrets.DIRECT_URL }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.SH_AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.SH_AWS_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: us-east-1
+        run: >-
+          npx tsx workers/sh-kick-followers.ts --write --skip-extract
+          --work-dir ${{ runner.temp }}/sh-social
       # New follower readings just landed: recompute the follower change the
       # creator cards show, so it does not wait for tomorrow's daily run.
       - name: Follower change for every creator
@@ -145,6 +162,26 @@ jobs:
         run: >-
           npx tsx workers/streamhatchet-ingest-social-profiles.ts
           --social-links --write
+          --work-dir ${{ runner.temp }}/sh-social
+      # One creator = one page, as in Stream Hatchet BI: profiles holding
+      # channels of the same contact are merged (5,382 pairs by hand on
+      # 2026-12-06, e.g. huahed's Kick on huahed-2; new Kick profiles keep
+      # arriving with the Sunday catalog catch-up). Guards skip contacts that
+      # hold someone else's account; the run is stored for the nightly
+      # parity check. Reuses the export the step above downloaded.
+      - name: Merge profiles that share a Stream Hatchet contact
+        if: ${{ !cancelled() }}
+        timeout-minutes: 90
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          DIRECT_URL: ${{ secrets.DIRECT_URL }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.SH_AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.SH_AWS_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: us-east-1
+          NODE_OPTIONS: --max-old-space-size=6144
+        run: >-
+          npx tsx workers/streamhatchet-ingest-social-profiles.ts
+          --merge-split-contacts --write --skip-extract
           --work-dir ${{ runner.temp }}/sh-social
       # Country, language and gender from Stream Hatchet's contacts where a
       # creator has none, and YouTube @handles where we hold a channel id,

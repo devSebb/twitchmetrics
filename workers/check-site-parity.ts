@@ -38,6 +38,15 @@ const MAX_GROWTH = 0.5;
  * whose figure Stream Hatchet did not refresh. 20 % slack over that.
  */
 const CARDS_WITHOUT_CHANGE_LIMIT = 420_000;
+/** Written by streamhatchet-ingest-social-profiles --merge-split-contacts. */
+const SPLIT_CONTACTS_JOB = "split-contacts-merge";
+/**
+ * Contacts left split over 2+ listed profiles after the weekly merge: the
+ * pairs its guards skip (someone else's account, two claimed profiles), 12
+ * after the first run on 2026-12-06 (1,620 before), plus a week of new
+ * profiles. Slack for that.
+ */
+const SPLIT_CONTACTS_LIMIT = 150;
 
 const prisma = new PrismaClient();
 
@@ -200,22 +209,38 @@ const CHECKS: Check[] = [
   },
   {
     key: "split_contacts",
-    title: "Stream Hatchet contacts split over 2+ listed profiles",
+    title:
+      "Stream Hatchet contacts split over 2+ listed profiles (social export, after the weekly contact merge)",
     kind: "fail",
-    limit: 200,
-    fix: "Contact merge for those contacts (streamhatchet-ingest-social-profiles --contact-ids).",
-    run: () =>
-      count(Prisma.sql`
-        WITH ch AS (
-          SELECT m."contactId", coalesce(c."mergedIntoId", c.id) AS pid
-          FROM "ShLiveMetric" m JOIN "CreatorProfile" c ON c.id = m."creatorProfileId"
-          WHERE m.date = (SELECT max(date) FROM "ShLiveMetric" WHERE date >= (now() - interval '10 days')::date)
-            AND m.level = 'channel')
-        SELECT count(*) AS n FROM (
-          SELECT ch."contactId"
-          FROM ch JOIN "CreatorProfile" p ON p.id = ch.pid AND p.listed AND p."mergedIntoId" IS NULL
-          GROUP BY ch."contactId" HAVING count(DISTINCT ch.pid) > 1
-        ) x`),
+    limit: SPLIT_CONTACTS_LIMIT,
+    fix: "streamhatchet-ingest-social-profiles --merge-split-contacts (dry run first; skipped pairs are in split-contacts-plan.csv).",
+    // Same rule as the merge itself: a contact whose channels, on any
+    // platform, sit on 2+ listed profiles. Until 2026-12-06 this counted
+    // live Twitch/Kick/YouTube channels in the 7/30/90-day file only, and
+    // said 65 while the export had 1,620 (huahed's Kick on huahed-2 among
+    // them). The export is not in the database, so the merge step stores
+    // what is left after it in its IngestionRun and this reads that.
+    run: async () => {
+      const run = await prisma.ingestionRun.findFirst({
+        where: {
+          jobType: SPLIT_CONTACTS_JOB,
+          status: { in: ["success", "failed"] },
+        },
+        orderBy: { startedAt: "desc" },
+        select: { startedAt: true, metadata: true },
+      });
+      if (!run || Date.now() - run.startedAt.getTime() > 9 * DAY_MS) {
+        throw new Error(
+          `no ${SPLIT_CONTACTS_JOB} run in 9 days (sh-follower-freshness social-links job)`,
+        );
+      }
+      const left = (run.metadata as { remainingListedContacts?: number })
+        ?.remainingListedContacts;
+      if (typeof left !== "number") {
+        throw new Error(`${SPLIT_CONTACTS_JOB} run has no remainingListedContacts`);
+      }
+      return left;
+    },
   },
   {
     key: "game_pages_missing",
