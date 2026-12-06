@@ -15,7 +15,12 @@
  *
  * WHAT, per listed creator whose channels belong to exactly one contact:
  *  - name: the contact's name, unless the creator claimed the profile;
- *  - country, language, gender: the contact's, where ours is empty;
+ *  - country, language, gender: the contact's, where ours is empty. Also
+ *    for a contact whose channels sit on several profiles (a second channel
+ *    kept as its own profile, a split creator): the profile the 7/30/90-day
+ *    file links the contact to, the one whose tiles show the contact's
+ *    numbers (BI check 2026-12-06: asmongold, jynxzi, lofigirl had no
+ *    language this way; 6 of 57 sampled languages);
  *  - YouTube handle: the export's @handle where ours is a channel id;
  *  - with --fix-channels: when the contact's biggest channel on a platform
  *    is 10x the one we show (and 100K+), the shown one has not streamed in
@@ -328,22 +333,60 @@ async function exportAccounts(path: string) {
   log("Accounts exported", { rows: exported });
 }
 
+/** Contact -> profile links of the newest 7/30/90-day file (ShLiveMetric). */
+async function exportLiveContacts(path: string) {
+  const fd = openSync(path, "w");
+  writeSync(fd, "canonical,contact_id");
+  let cursor: string | null = null;
+  let exported = 0;
+  for (;;) {
+    const rows: { id: string; canonical: string; contact_id: string }[] =
+      await withRetry(() =>
+        prisma.$queryRaw(Prisma.sql`
+        SELECT id::text AS id, "creatorProfileId"::text AS canonical, "contactId"::text AS contact_id
+        FROM "ShLiveMetric"
+        WHERE level = 'creator'
+          AND date = (SELECT max(date) FROM "ShLiveMetric" WHERE level = 'creator')
+          ${cursor ? Prisma.sql`AND id > ${cursor}::uuid` : Prisma.empty}
+        ORDER BY id LIMIT 50000`),
+      );
+    if (rows.length === 0) break;
+    writeSync(
+      fd,
+      "\n" + rows.map((r) => `${r.canonical},${r.contact_id}`).join("\n"),
+    );
+    exported += rows.length;
+    cursor = rows[rows.length - 1]!.id;
+  }
+  closeSync(fd);
+  log("Live contact links exported", { rows: exported });
+}
+
 async function main() {
   const acc = `${WORK}/cd-accounts.csv`;
   await exportAccounts(acc);
+  const liveCsv = `${WORK}/cd-live.csv`;
+  await exportLiveContacts(liveCsv);
   const sp = `read_parquet('${WORK}/sp.parquet')`;
   const contacts = `read_parquet('${WORK}/contacts.parquet')`;
   const accounts = `read_csv('${acc}', header=true, all_varchar=true)`;
 
   // Contact -> the one canonical profile it maps to (and that profile maps
-  // back to that contact only), with the contact's details.
+  // back to that contact only), with the contact's details: via 'unique'.
+  // Then, for contacts and profiles not matched that way, the profile the
+  // 7/30/90-day file links the contact to: via 'live' (details only, never
+  // names or channels).
   duckdb(`COPY (
     WITH s AS (SELECT DISTINCT contact_id, platform, user_id FROM ${sp} WHERE contact_id IS NOT NULL),
     m AS (SELECT s.contact_id, a.canonical FROM s JOIN ${accounts} a ON a.platform = s.platform AND a.user_id = s.user_id GROUP BY 1, 2),
     one AS (SELECT contact_id, any_value(canonical) AS canonical FROM m GROUP BY 1 HAVING count(DISTINCT canonical) = 1),
-    uniq AS (SELECT * FROM one WHERE canonical IN (SELECT canonical FROM one GROUP BY 1 HAVING count(*) = 1)),
+    uniq AS (SELECT contact_id, canonical, 'unique' AS via FROM one WHERE canonical IN (SELECT canonical FROM one GROUP BY 1 HAVING count(*) = 1)),
+    live AS (SELECT canonical, any_value(CAST(contact_id AS BIGINT)) AS contact_id FROM read_csv('${liveCsv}', header=true, all_varchar=true) GROUP BY 1 HAVING count(DISTINCT contact_id) = 1),
+    extra AS (SELECT contact_id, canonical, 'live' AS via FROM live
+              WHERE canonical NOT IN (SELECT canonical FROM uniq) AND contact_id NOT IN (SELECT contact_id FROM uniq)),
+    pick AS (SELECT * FROM uniq UNION ALL SELECT * FROM extra),
     c AS (SELECT contact_id, any_value(name) AS name, any_value(country) AS country, any_value(lang) AS lang, any_value(gender) AS gender FROM ${contacts} GROUP BY 1)
-    SELECT uniq.canonical, uniq.contact_id, c.name, c.country, c.lang, c.gender FROM uniq JOIN c USING (contact_id)
+    SELECT pick.canonical, pick.contact_id, pick.via, c.name, c.country, c.lang, c.gender FROM pick JOIN c USING (contact_id)
   ) TO '${WORK}/cd-details.csv' (HEADER);`);
 
   // YouTube accounts whose handle is a channel id, with the export's handle.
@@ -359,7 +402,7 @@ async function main() {
   // Candidates first, then where else the big channel sits (scanning every
   // account per candidate took 23 minutes).
   duckdb(`COPY (
-    WITH d AS (SELECT * FROM read_csv('${WORK}/cd-details.csv', header=true, all_varchar=true)),
+    WITH d AS (SELECT * FROM read_csv('${WORK}/cd-details.csv', header=true, all_varchar=true) WHERE via = 'unique'),
     s AS (SELECT contact_id, platform, user_id, any_value(username) AS username, any_value(raw_url) AS raw_url, max(reach) AS reach FROM ${sp} WHERE contact_id IS NOT NULL GROUP BY 1, 2, 3),
     big AS (SELECT * FROM (SELECT s.*, row_number() OVER (PARTITION BY contact_id, platform ORDER BY reach DESC NULLS LAST) AS rk FROM s) WHERE rk = 1),
     own AS (SELECT a.* FROM ${accounts} a WHERE a.profile_id = a.canonical),
@@ -388,6 +431,7 @@ async function main() {
   const channels = readCsv(`${WORK}/cd-channels.csv`);
   log("Plans built", {
     contacts: details.length,
+    contactsViaLiveFile: details.filter((d) => d.via === "live").length,
     handles: handles.length,
     channelCandidates: channels.length,
   });
@@ -406,6 +450,7 @@ async function main() {
   const updates: {
     id: string;
     slug: string;
+    via: string;
     before: Partial<Prof>;
     set: Record<string, string>;
   }[] = [];
@@ -428,6 +473,7 @@ async function main() {
       if (
         name &&
         !SKIP_NAMES &&
+        d.via === "unique" &&
         name.length <= 80 &&
         !name.includes("@") &&
         name !== p.displayName &&
@@ -446,6 +492,7 @@ async function main() {
         updates.push({
           id: p.id,
           slug: p.slug,
+          via: d.via ?? "unique",
           before: {
             displayName: p.displayName,
             country: p.country,
@@ -460,6 +507,7 @@ async function main() {
   const countBy = (k: string) => updates.filter((u) => k in u.set).length;
   log("Detail changes", {
     profiles: updates.length,
+    viaLiveFile: updates.filter((u) => u.via === "live").length,
     names: countBy("displayName"),
     countries: countBy("country"),
     languages: countBy("language"),
