@@ -391,11 +391,13 @@ async function main() {
     SELECT pick.canonical, pick.contact_id, pick.via, c.name, c.country, c.lang, c.gender FROM pick JOIN c USING (contact_id)
   ) TO '${WORK}/cd-details.csv' (HEADER);`);
 
-  // YouTube accounts whose handle is a channel id, with the export's handle.
+  // YouTube accounts showing a channel id or a channel title where the
+  // export has the @handle, which is what BI's header lists ("@caedrel";
+  // 196,691 showed a title on 2026-12-05).
   duckdb(`COPY (
     SELECT a.account_id, a.username AS current, any_value(s.username) AS handle
     FROM ${accounts} a JOIN ${sp} s ON s.platform = 'youtube' AND s.user_id = a.user_id
-    WHERE a.platform = 'youtube' AND regexp_full_match(a.username, 'UC[A-Za-z0-9_-]{22}')
+    WHERE a.platform = 'youtube' AND a.username NOT LIKE '@%'
       AND s.username LIKE '@%'
     GROUP BY 1, 2
   ) TO '${WORK}/cd-handles.csv' (HEADER);`);
@@ -482,10 +484,19 @@ async function main() {
       )
         set.displayName = name;
       const country = (d.country ?? "").trim().toUpperCase();
-      if (!p.country && /^[A-Z]{2}$/.test(country)) set.country = country;
+      // BI's header shows the contact's country and language even where we
+      // had another (bluey: GB here, Australia in BI); a claimed creator's
+      // own value stays.
+      if (
+        /^[A-Z]{2}$/.test(country) &&
+        country !== p.country &&
+        (!p.country || !claimed)
+      )
+        set.country = country;
       const lang = (d.lang ?? "").trim().toLowerCase();
       const lang2 = LANG_2[lang] ?? (/^[a-z]{2}$/.test(lang) ? lang : "");
-      if (!p.language && lang2) set.language = lang2;
+      if (lang2 && lang2 !== p.language && (!p.language || !claimed))
+        set.language = lang2;
       const gender = (d.gender ?? "").trim().toLowerCase();
       if (!p.gender && (gender === "male" || gender === "female"))
         set.gender = gender;
