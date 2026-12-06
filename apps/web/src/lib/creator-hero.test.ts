@@ -253,14 +253,15 @@ describe("meta line", () => {
     expect(languageLabel(null)).toBeNull();
   });
 
-  it("names Stream Hatchet's non-ISO country values instead of printing them", () => {
-    expect(countryLabel("EN")).toBe("England");
-    expect(countryLabel("GB-WLS")).toBe("Wales");
-    expect(countryLabel("GB-EDH")).toBe("Scotland");
-    expect(countryLabel("PO")).toBe("Poland");
-    expect(countryLabel("SW")).toBe("Sweden");
-    expect(countryLabel("UK")).toBe("United Kingdom");
-    expect(countryLabel("ES-CT")).toBe("Spain");
+  it("shows no country for Stream Hatchet's non-ISO values, like BI", () => {
+    // BI shows no country for values that are not ISO codes (phil-foden "EN").
+    expect(countryLabel("EN")).toBeNull();
+    expect(countryLabel("GB-WLS")).toBeNull();
+    expect(countryLabel("GB-EDH")).toBeNull();
+    expect(countryLabel("PO")).toBeNull();
+    expect(countryLabel("SW")).toBeNull();
+    expect(countryLabel("UK")).toBeNull();
+    expect(countryLabel("ES-CT")).toBeNull();
     // Stored truncated by an older writer; still the right country.
     expect(countryLabel("Pe")).toBe("Peru");
     expect(countryLabel("Eg")).toBe("Egypt");

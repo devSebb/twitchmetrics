@@ -99,45 +99,23 @@ function displayName(type: "region" | "language", code: string): string | null {
   }
 }
 
-// Country values in Stream Hatchet's contacts that are not ISO 3166-1 codes
-// (export 2026-12-05), which 262 listed headers printed raw:
-//  - "EN" (8,973 contacts): England. The listed ones are England's
-//    footballers (phil-foden, jack-grealish, declan-rice) and the cities
-//    given are Manchester, London, Liverpool.
-//  - "GB-WLS" (5,369, every one with city "Wales") and "GB-EDH" (2,157,
-//    every one "Edinburgh"): ISO 3166-2 subdivisions from a geocoded
-//    location, named as the UK nation like "EN".
-//  - "PO" (8; Warsaw, kamifn1) is Poland, "SW" (5; Stockholm, stormen) is
-//    Sweden, "UK" (1) is the United Kingdom.
-// Full names ("Peru" 40,077, "Egypt" 3,763) already read as themselves.
-const COUNTRY_NAMES: Record<string, string> = {
-  EN: "England",
-  "GB-ENG": "England",
-  "GB-WLS": "Wales",
-  "GB-EDH": "Scotland",
-  "GB-SCT": "Scotland",
-  "GB-NIR": "Northern Ireland",
-};
-const COUNTRY_CODE_ALIASES: Record<string, string> = {
-  UK: "GB",
-  PO: "PL",
-  SW: "SE",
-};
-
+// Stream Hatchet's contacts also hold country values that are not ISO
+// 3166-1 codes (export 2026-12-05): "EN" (8,973 contacts, England's
+// footballers such as phil-foden), "GB-WLS" (5,369), "GB-EDH" (2,157), "PO",
+// "SW", "UK". 262 listed headers printed them raw. BI shows no country for
+// them (phil-foden, contact 77528781, checked 2026-12-07), so neither do we:
+// a code is shown only when it names a country. Full names ("Peru" 40,077,
+// "Egypt" 3,763) read as themselves.
 export function countryLabel(value: string | null): string | null {
   const raw = value?.trim();
   if (!raw) return null;
   const upper = raw.toUpperCase();
-  const named = COUNTRY_NAMES[upper];
-  if (named) return named;
-  // Any other subdivision code ("ES-CT") reads as its country.
-  const code = /^[A-Z]{2}-[A-Z0-9]{1,3}$/.test(upper)
-    ? upper.slice(0, 2)
-    : upper;
-  if (!/^[A-Z]{2}$/.test(code)) return raw;
-  // A two-letter value no country has is not shown: a raw "EN" in the
-  // header read as a bug, not a place.
-  return displayName("region", COUNTRY_CODE_ALIASES[code] ?? code);
+  if (/^[A-Z]{2}(-[A-Z0-9]{1,3})?$/.test(upper)) {
+    return /^[A-Z]{2}$/.test(upper) && upper !== "UK"
+      ? displayName("region", upper)
+      : null;
+  }
+  return raw;
 }
 
 /** Where BI names a language differently from Intl ("tl" is "Filipino" there). */
