@@ -149,8 +149,8 @@ jobs:
       # Country, language and gender from Stream Hatchet's contacts where a
       # creator has none, and YouTube @handles where we hold a channel id,
       # from the export just downloaded (BI check 2026-12-04: 43,944
-      # countries and 607,080 languages were missing). Names are left alone:
-      # a contact name is often the person's real name.
+      # countries and 607,080 languages were missing). Names follow the
+      # contact too, as BI's header does (2026-12-06), except claimed profiles.
       - name: Creator details from Stream Hatchet's contacts
         if: ${{ !cancelled() }}
         # About 10 minutes locally; a hang must not eat the job's 4 hours.
@@ -160,7 +160,7 @@ jobs:
           DIRECT_URL: ${{ secrets.DIRECT_URL }}
           NODE_OPTIONS: --max-old-space-size=6144
         run: >-
-          npx tsx workers/sh-contact-details.ts --write --skip-names
+          npx tsx workers/sh-contact-details.ts --write
           --work-dir ${{ runner.temp }}/sh-social
       # New follower readings just landed: recompute the follower change the
       # creator cards show, so it does not wait for tomorrow's daily run.

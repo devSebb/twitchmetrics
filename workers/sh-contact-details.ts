@@ -14,7 +14,9 @@
  * "@msvaleriechaostoo" (119 subscribers) next to the 2.06M of @hasanabi.
  *
  * WHAT, per listed creator whose channels belong to exactly one contact:
- *  - name: the contact's name, unless the creator claimed the profile;
+ *  - name: the contact's name, unless the creator claimed the profile
+ *    (BI's header shows the contact's name: "Auron" for auronplay,
+ *    "elrubiusOMG" for rubius; 12 of 65 sampled names differed 2026-12-06);
  *  - country, language, gender: the contact's, where ours is empty. Also
  *    for a contact whose channels sit on several profiles (a second channel
  *    kept as its own profile, a split creator): the profile the 7/30/90-day
@@ -473,7 +475,6 @@ async function main() {
       if (
         name &&
         !SKIP_NAMES &&
-        d.via === "unique" &&
         name.length <= 80 &&
         !name.includes("@") &&
         name !== p.displayName &&
@@ -627,6 +628,15 @@ async function main() {
       await withRetry(() =>
         prisma.$executeRaw(Prisma.sql`
         UPDATE "CreatorProfile" AS p SET ${Prisma.raw(`"${field}"`)} = v.val, "updatedAt" = now()
+        ${
+          // Search finds a creator by name: the new name joins the search
+          // text (the old one, usually the login, stays as a username).
+          field === "displayName"
+            ? Prisma.sql`, "searchText" = CASE
+                WHEN strpos(coalesce(p."searchText", ''), lower(v.val)) > 0 THEN p."searchText"
+                ELSE btrim(coalesce(p."searchText", '') || ' ' || lower(v.val)) END`
+            : Prisma.empty
+        }
         FROM (VALUES ${tuples}) AS v(id, val) WHERE p.id = v.id`),
       );
     }
