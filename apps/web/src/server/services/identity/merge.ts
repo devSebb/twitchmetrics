@@ -210,6 +210,38 @@ export async function moveShHistoryForAccount(
 }
 
 /**
+ * Re-point every StreamHatchet fact/rollup row still owned by the given
+ * profiles to another profile, whatever channel id it carries.
+ *
+ * `moveShHistoryForAccount` matches by channel id, which misses rows the
+ * import attached by username (Kick facts can carry a different id than the
+ * account, e.g. "1404642sh"): the 2026-12-01 merges left 261 such rollup days
+ * on 20 stubs. A merged stub owns no history by definition, so a merge sweeps
+ * whatever is left on it.
+ */
+export async function moveShHistoryForProfiles(
+  tx: Prisma.TransactionClient,
+  fromProfileIds: string[],
+  toProfileId: string,
+): Promise<{ sessions: number; rollups: number; gameRollups: number }> {
+  if (fromProfileIds.length === 0) {
+    return { sessions: 0, rollups: 0, gameRollups: 0 };
+  }
+  const where = { source: SOURCE, creatorProfileId: { in: fromProfileIds } };
+  const data = { creatorProfileId: toProfileId };
+  const [sessions, rollups, gameRollups] = await Promise.all([
+    tx.streamSessionFact.updateMany({ where, data }),
+    tx.channelDailyRollup.updateMany({ where, data }),
+    tx.channelGameDailyRollup.updateMany({ where, data }),
+  ]);
+  return {
+    sessions: sessions.count,
+    rollups: rollups.count,
+    gameRollups: gameRollups.count,
+  };
+}
+
+/**
  * Rebuild CreatorDailyRollup for profiles whose SH history just moved.
  *
  * Best-effort by design: the merge itself has already committed, and a failed
@@ -336,6 +368,7 @@ export async function mergeProfiles(params: MergeParams): Promise<MergeResult> {
   let movedStreamSessions = 0;
   let movedChannelRollups = 0;
   let movedChannelGameRollups = 0;
+  let olderStubIds: string[] = [];
 
   await prisma.$transaction(async (tx) => {
     for (const account of movable) {
@@ -357,6 +390,33 @@ export async function mergeProfiles(params: MergeParams): Promise<MergeResult> {
       movedChannelRollups += moved.rollups;
       movedChannelGameRollups += moved.gameRollups;
     }
+
+    // Profiles merged into `other` earlier follow it to the canonical, so a
+    // stub always points at a live profile (one hop). Left pointing at
+    // `other`, their accounts resolved to `other` — itself a stub — and every
+    // daily import attached their streams to it, off the creator page (88
+    // such chains from the 2026-12-01 merges; vulpixie lost 201 streams).
+    const olderStubs = await tx.creatorProfile.findMany({
+      where: { mergedIntoId: other.id },
+      select: { id: true },
+    });
+    olderStubIds = olderStubs.map((s) => s.id);
+    if (olderStubIds.length > 0) {
+      await tx.creatorProfile.updateMany({
+        where: { id: { in: olderStubIds } },
+        data: { mergedIntoId: canonical.id },
+      });
+    }
+    // Whatever history is still on `other` or its older stubs (rows matched
+    // by username, the older stubs' channels) belongs to the canonical too.
+    const swept = await moveShHistoryForProfiles(
+      tx,
+      [other.id, ...olderStubIds],
+      canonical.id,
+    );
+    movedStreamSessions += swept.sessions;
+    movedChannelRollups += swept.rollups;
+    movedChannelGameRollups += swept.gameRollups;
 
     await tx.creatorProfile.update({
       where: { id: other.id },
@@ -393,6 +453,7 @@ export async function mergeProfiles(params: MergeParams): Promise<MergeResult> {
           movedAccountIds: movable.map((a) => a.id),
           notMovedAccountIds: notMoved.map((a) => a.id),
           otherPriorListed: other.listed,
+          repointedStubIds: olderStubIds,
         },
       },
       update: {
@@ -407,6 +468,7 @@ export async function mergeProfiles(params: MergeParams): Promise<MergeResult> {
           movedAccountIds: movable.map((a) => a.id),
           notMovedAccountIds: notMoved.map((a) => a.id),
           otherPriorListed: other.listed,
+          repointedStubIds: olderStubIds,
         },
       },
     });
@@ -427,7 +489,7 @@ export async function mergeProfiles(params: MergeParams): Promise<MergeResult> {
   // days (the stub keeps rows for facts it no longer owns, the canonical is
   // missing the ones it gained).
   if (movedStreamSessions > 0) {
-    await recomputeMergedCreatorDays([canonical.id, other.id]);
+    await recomputeMergedCreatorDays([canonical.id, other.id, ...olderStubIds]);
   }
 
   log.info(
@@ -475,20 +537,36 @@ export async function unmergeProfiles(identityLinkId: string): Promise<void> {
     movedAccountIds?: string[];
     notMovedAccountIds?: string[];
     otherPriorListed?: boolean;
+    repointedStubIds?: string[];
   };
   const movedAccountIds = reversal.movedAccountIds ?? [];
   const notMovedAccountIds = reversal.notMovedAccountIds ?? [];
+  // Stubs that pointed at the restored profile before the merge, and still
+  // point where the merge sent them.
+  const repointedStubs = await prisma.creatorProfile.findMany({
+    where: {
+      id: { in: reversal.repointedStubIds ?? [] },
+      mergedIntoId: link.canonicalProfileId,
+    },
+    select: { id: true },
+  });
+  const repointedStubIds = repointedStubs.map((s) => s.id);
 
-  const [movedAccounts, notMovedAccounts] = await Promise.all([
-    prisma.platformAccount.findMany({
-      where: { id: { in: movedAccountIds } },
-      select: { id: true, platform: true, platformUserId: true },
-    }),
-    prisma.platformAccount.findMany({
-      where: { id: { in: notMovedAccountIds } },
-      select: { id: true, platform: true, platformUserId: true },
-    }),
-  ]);
+  const [movedAccounts, notMovedAccounts, repointedStubAccounts] =
+    await Promise.all([
+      prisma.platformAccount.findMany({
+        where: { id: { in: movedAccountIds } },
+        select: { id: true, platform: true, platformUserId: true },
+      }),
+      prisma.platformAccount.findMany({
+        where: { id: { in: notMovedAccountIds } },
+        select: { id: true, platform: true, platformUserId: true },
+      }),
+      prisma.platformAccount.findMany({
+        where: { creatorProfileId: { in: repointedStubIds } },
+        select: { id: true, platform: true, platformUserId: true },
+      }),
+    ]);
 
   await prisma.$transaction(async (tx) => {
     for (const account of movedAccounts) {
@@ -502,6 +580,16 @@ export async function unmergeProfiles(identityLinkId: string): Promise<void> {
     // the canonical — give it back too.
     for (const account of notMovedAccounts) {
       await moveShHistoryForAccount(tx, account, link.otherProfileId);
+    }
+    // The restored profile's own earlier stubs go back to it, history too.
+    if (repointedStubIds.length > 0) {
+      await tx.creatorProfile.updateMany({
+        where: { id: { in: repointedStubIds } },
+        data: { mergedIntoId: link.otherProfileId },
+      });
+      for (const account of repointedStubAccounts) {
+        await moveShHistoryForAccount(tx, account, link.otherProfileId);
+      }
     }
 
     await tx.creatorProfile.update({

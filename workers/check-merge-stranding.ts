@@ -10,9 +10,12 @@
  * canonical. Nothing reads through `mergedFrom`, so a row left on a stub is
  * invisible on the creator page.
  *
- * Read-only. Exits 1 when any history row is stranded, so the weekly workflow
- * fails loudly instead of silently drifting; the fix is
- *   npx tsx workers/repair-merge-stranding.ts --phase history --write
+ * Also checks that no stub is merged into another stub (imports resolve one
+ * hop, so the inner stub's channels would keep landing off the creator page).
+ *
+ * Read-only. Exits 1 when any history row is stranded or any chain exists, so
+ * the weekly workflow fails loudly instead of silently drifting; the fix is
+ *   npx tsx workers/repair-merge-stranding.ts --phase chains --write --backup <file>
  *
  * Options:
  *   --limit-offenders N   how many offending stubs to print (default 20)
@@ -103,22 +106,45 @@ async function main() {
   }
 
   // Expected and not a failure: a same-platform account keeps living on the
-  // stub. Reported so the two situations are never confused.
-  const stubOwnedAccounts = await prisma.platformAccount.count({
-    where: { creatorProfileId: { in: stubIds } },
-  });
+  // stub. Reported so the two situations are never confused. Counted chunk by
+  // chunk like the history: all stub ids in one statement went past
+  // Postgres's 32,767 bind variables (38,734 stubs, 2026-12-06).
+  let stubOwnedAccounts = 0;
+  for (const ids of chunk(stubIds, ID_CHUNK)) {
+    stubOwnedAccounts += await prisma.platformAccount.count({
+      where: { creatorProfileId: { in: ids } },
+    });
+  }
 
   const total =
     counts.streamSessionFact +
     counts.channelDailyRollup +
     counts.channelGameDailyRollup;
 
+  // A stub must point at a live profile: imports resolve one hop, so a stub
+  // merged into another stub sends its channels' streams to that stub
+  // (2026-12-01: 88 such chains).
+  const stubIdSet = new Set(stubIds);
+  const chains = stubs.filter(
+    (s) => s.mergedIntoId && stubIdSet.has(s.mergedIntoId),
+  );
+
   log("info", "History rows on merged stubs", {
     ...counts,
     total,
     stubsAffected: perStub.size,
     stubOwnedAccounts_expected: stubOwnedAccounts,
+    stubsPointingAtStubs: chains.length,
   });
+
+  if (chains.length > 0) {
+    log("error", "Stubs merged into stubs — flatten the chains", {
+      chains: chains.length,
+      examples: chains.slice(0, LIMIT_OFFENDERS).map((s) => s.slug),
+      fix: "npx tsx workers/repair-merge-stranding.ts --phase chains --write --backup <file>",
+    });
+    process.exitCode = 1;
+  }
 
   if (total === 0) {
     log("info", "OK — no stranded history");
@@ -135,9 +161,9 @@ async function main() {
       rows,
     }));
 
-  log("error", "Stranded history found — run the history repair", {
+  log("error", "Stranded history found — run the chains repair", {
     total,
-    fix: "npx tsx workers/repair-merge-stranding.ts --phase history --write",
+    fix: "npx tsx workers/repair-merge-stranding.ts --phase chains --write --backup <file>",
     offenders,
   });
   process.exitCode = 1;

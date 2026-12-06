@@ -22,18 +22,32 @@
  *   history  — for every remaining stub-owned tracked account, move its SH
  *              facts/rollups to the canonical (the fix now baked into
  *              mergeProfiles, applied retroactively).
+ *   chains   — point every stub at a live profile (A -> B -> C becomes
+ *              A -> C), then move every SH row still owned by a stub to the
+ *              stub's canonical and rebuild both sides' CreatorDailyRollup.
+ *              The 2026-12-01 merges folded 78 profiles that already had
+ *              stubs; the daily import resolves one hop, so those stubs'
+ *              channels kept landing on a stub (3,930 rows on 39 stubs by
+ *              2026-12-06, 261 of them Kick rows matched by username). Not
+ *              part of the default run; needs --backup <file> with --write.
  *
  * Options:
  *   --write                apply (default: dry-run report only)
- *   --phase swaps|history  run one phase (default: both, swaps first)
+ *   --phase swaps|history|chains  run one phase (default: swaps, history)
  *   --limit N              cap the number of swaps / accounts processed
  *   --slug <slug>          restrict to one canonical (by current slug)
+ *   --backup <file>        chains: JSON of every change, written before it
  *
  * Usage: pnpm worker:repair-merge-stranding [-- --write]
  */
+import { writeFileSync } from "node:fs";
 import { Prisma, prisma, type Platform } from "@twitchmetrics/database";
 import { recomputeCreatorAggregatesMany } from "@twitchmetrics/core/creator-aggregates";
-import { moveShHistoryForAccount } from "../apps/web/src/server/services/identity/merge";
+import { recomputeCreatorRollupsForProfiles } from "@twitchmetrics/core/rollups";
+import {
+  moveShHistoryForAccount,
+  moveShHistoryForProfiles,
+} from "../apps/web/src/server/services/identity/merge";
 
 /** Same rule as legacy-redirects.slugifyName (that module drags in `@/` imports). */
 function slugifyName(name: string): string {
@@ -53,6 +67,7 @@ const argValue = (name: string): string | undefined => {
 const PHASE = argValue("--phase") ?? "both";
 const LIMIT = Number.parseInt(argValue("--limit") ?? "0", 10) || 0;
 const ONLY_SLUG = argValue("--slug") ?? null;
+const BACKUP = argValue("--backup") ?? null;
 
 const TX_OPTIONS = { timeout: 180_000, maxWait: 15_000 };
 const TRACKED_STREAM_PLATFORMS: Platform[] = ["twitch", "youtube", "kick"];
@@ -509,11 +524,170 @@ async function runHistory() {
   );
 }
 
+// ---------------------------------------------------------------------------
+// Phase 3: chains (stub -> stub -> canonical) and history left on stubs
+// ---------------------------------------------------------------------------
+
+type ChainRow = { id: string; slug: string; from_id: string; to_id: string };
+type StubWithHistory = {
+  stub_id: string;
+  stub_slug: string;
+  canonical_id: string;
+  canonical_slug: string;
+  canonical_merged: boolean;
+  sessions: bigint;
+  rollups: bigint;
+  game_rollups: bigint;
+};
+
+async function runChains() {
+  if (WRITE && !BACKUP)
+    throw new Error("--phase chains --write needs --backup <file>");
+  const backup: {
+    repointed: ChainRow[];
+    moved: {
+      stubId: string;
+      canonicalId: string;
+      sessionIds: string[];
+      rollupIds: string[];
+      gameRollupIds: string[];
+    }[];
+  } = { repointed: [], moved: [] };
+  const saveBackup = () => {
+    if (BACKUP) writeFileSync(BACKUP, JSON.stringify(backup, null, 1));
+  };
+
+  // 1. Flatten: a stub pointing at a stub moves on to that stub's target.
+  for (let hop = 1; hop <= 5; hop++) {
+    const rows = await withRetry(
+      () =>
+        prisma.$queryRaw<ChainRow[]>`
+        SELECT a.id::text AS id, a.slug, b.id::text AS from_id, b."mergedIntoId"::text AS to_id
+        FROM "CreatorProfile" a JOIN "CreatorProfile" b ON b.id = a."mergedIntoId"
+        WHERE b."mergedIntoId" IS NOT NULL AND b."mergedIntoId" <> a.id`,
+    );
+    log("info", `chains (hop ${hop}): ${rows.length}`, {
+      examples: rows
+        .slice(0, 5)
+        .map((r) => `${r.slug} -> ${r.from_id} -> ${r.to_id}`),
+    });
+    if (rows.length === 0 || !WRITE) break;
+    backup.repointed.push(...rows);
+    saveBackup();
+    const updated = await withRetry(
+      () =>
+        prisma.$executeRaw`
+        UPDATE "CreatorProfile" AS a SET "mergedIntoId" = b."mergedIntoId", "updatedAt" = now()
+        FROM "CreatorProfile" AS b
+        WHERE b.id = a."mergedIntoId" AND b."mergedIntoId" IS NOT NULL AND b."mergedIntoId" <> a.id`,
+    );
+    log("info", `re-pointed ${updated} stubs`);
+  }
+
+  // 2. Every SH row still owned by a stub goes to the stub's canonical.
+  const stubs = await withRetry(
+    () =>
+      prisma.$queryRaw<StubWithHistory[]>`
+      WITH s AS (
+        SELECT s.id, s.slug, s."mergedIntoId",
+          (SELECT count(*) FROM "StreamSessionFact" f WHERE f."creatorProfileId" = s.id) AS sessions,
+          (SELECT count(*) FROM "ChannelDailyRollup" r WHERE r."creatorProfileId" = s.id) AS rollups,
+          (SELECT count(*) FROM "ChannelGameDailyRollup" g WHERE g."creatorProfileId" = s.id) AS game_rollups
+        FROM "CreatorProfile" s WHERE s."mergedIntoId" IS NOT NULL
+      )
+      SELECT s.id::text AS stub_id, s.slug AS stub_slug, c.id::text AS canonical_id, c.slug AS canonical_slug,
+             c."mergedIntoId" IS NOT NULL AS canonical_merged, s.sessions, s.rollups, s.game_rollups
+      FROM s JOIN "CreatorProfile" c ON c.id = s."mergedIntoId"
+      WHERE s.sessions + s.rollups + s.game_rollups > 0
+      ORDER BY s.sessions + s.rollups + s.game_rollups DESC`,
+  );
+  const total = (k: "sessions" | "rollups" | "game_rollups") =>
+    stubs.reduce((n, s) => n + Number(s[k]), 0);
+  log("info", `stubs with SH history: ${stubs.length}`, {
+    sessions: total("sessions"),
+    rollups: total("rollups"),
+    gameRollups: total("game_rollups"),
+    examples: stubs
+      .slice(0, 10)
+      .map(
+        (s) =>
+          `${s.stub_slug} -> ${s.canonical_slug} (${Number(s.sessions)} sessions)`,
+      ),
+  });
+  if (!WRITE) return;
+
+  const touched = new Set<string>();
+  for (const s of stubs) {
+    if (s.canonical_merged) {
+      log("warn", `SKIP ${s.stub_slug}: its canonical is itself merged`);
+      continue;
+    }
+    await withRetry(() =>
+      prisma.$transaction(async (tx) => {
+        const where = { source: "streamhatchet", creatorProfileId: s.stub_id };
+        const select = { id: true } as const;
+        const [f, r, g] = await Promise.all([
+          tx.streamSessionFact.findMany({ where, select }),
+          tx.channelDailyRollup.findMany({ where, select }),
+          tx.channelGameDailyRollup.findMany({ where, select }),
+        ]);
+        backup.moved.push({
+          stubId: s.stub_id,
+          canonicalId: s.canonical_id,
+          sessionIds: f.map((x) => x.id),
+          rollupIds: r.map((x) => x.id),
+          gameRollupIds: g.map((x) => x.id),
+        });
+        saveBackup();
+        const moved = await moveShHistoryForProfiles(
+          tx,
+          [s.stub_id],
+          s.canonical_id,
+        );
+        log(
+          "info",
+          `moved history: ${s.stub_slug} -> ${s.canonical_slug}`,
+          moved,
+        );
+      }, TX_OPTIONS),
+    );
+    touched.add(s.stub_id);
+    touched.add(s.canonical_id);
+  }
+
+  // 3. Both sides' merged days are stale now (same as after a merge).
+  const ids = [...touched];
+  for (let i = 0; i < ids.length; i += 20) {
+    const batch = ids.slice(i, i + 20);
+    const range = await withRetry(() =>
+      prisma.streamSessionFact.aggregate({
+        where: { source: "streamhatchet", creatorProfileId: { in: batch } },
+        _min: { streamBeginsAt: true },
+        _max: { streamEndsAt: true },
+      }),
+    );
+    if (!range._min.streamBeginsAt || !range._max.streamEndsAt) continue;
+    const result = await recomputeCreatorRollupsForProfiles(prisma, {
+      source: "streamhatchet",
+      profileIds: batch,
+      from: range._min.streamBeginsAt,
+      to: range._max.streamEndsAt,
+      retry: withRetry,
+    });
+    log(
+      "info",
+      `rebuilt creator daily rollups ${i + batch.length}/${ids.length}`,
+      result,
+    );
+  }
+}
+
 async function main() {
   log(
     "info",
     `start mode=${WRITE ? "WRITE" : "dry-run"} phase=${PHASE}${LIMIT ? ` limit=${LIMIT}` : ""}${ONLY_SLUG ? ` slug=${ONLY_SLUG}` : ""}`,
   );
+  if (PHASE === "chains") await runChains();
   if (PHASE === "swaps" || PHASE === "both") await runSwaps();
   if (PHASE === "history" || PHASE === "both") await runHistory();
   log("info", "done");
