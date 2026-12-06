@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { planSweepBatch, type SweepAccount } from "./subscriber-sweep";
+import {
+  planHandleUpdates,
+  planSweepBatch,
+  type SweepAccount,
+} from "./subscriber-sweep";
 
 const account = (id: string, followerCount: bigint | null): SweepAccount => ({
   id,
@@ -42,5 +46,39 @@ describe("planSweepBatch", () => {
     );
     expect(plan.changed).toEqual([]);
     expect(plan.hidden).toHaveLength(1);
+  });
+});
+
+describe("planHandleUpdates", () => {
+  const channelId = "UC8Qwnts13zIh2EYUCau6m3w"; // one-n-only-tv, 2026-12-06
+  const linked = (platformUsername: string): SweepAccount => ({
+    id: "a",
+    creatorProfileId: "creator-a",
+    platformUserId: channelId,
+    platformUsername,
+    followerCount: 156_000n,
+  });
+  const seen = (handle: string | null) =>
+    new Map([
+      [channelId, { subscriberCount: 392_000n, hidden: false, handle }],
+    ]);
+
+  it("replaces a stored channel id with the @handle YouTube returns", () => {
+    const account = linked(channelId);
+    expect(planHandleUpdates([account], seen("@onenonly"))).toEqual([
+      { account, handle: "@onenonly" },
+    ]);
+  });
+
+  it("never replaces a stored handle", () => {
+    expect(planHandleUpdates([linked("@older")], seen("@newer"))).toEqual([]);
+  });
+
+  it("skips channels without a handle or not returned", () => {
+    expect(planHandleUpdates([linked(channelId)], seen(null))).toEqual([]);
+    expect(planHandleUpdates([linked(channelId)], seen("legacyname"))).toEqual(
+      [],
+    );
+    expect(planHandleUpdates([linked(channelId)], new Map())).toEqual([]);
   });
 });

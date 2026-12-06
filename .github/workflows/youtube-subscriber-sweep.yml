@@ -4,14 +4,22 @@
 # social export, which rarely re-checks a channel; a profile could say
 # "Updated 2d ago" over a count from three months back (Maher Roblox 656K
 # against YouTube's 962K, QA 2026-11-24). This asks the YouTube Data API for
-# every listed channel once a day: 50 channels per call, 1 quota unit a call,
-# ~5,800 of the 10,000 daily units, about half an hour.
+# every listed channel once a day: 50 channels per call, 1 quota unit a call.
+# Two passes, tracked channels first:
+#   - tracked (~300K channels): up to 6,000 units, 20-60 minutes;
+#   - linked YouTube channels on creators (link-only, 203,798, until
+#     2026-12-06 only Stream Hatchet's months-old count: tempodotco 408K
+#     against BI 2.04M): 2,000 units = 100,000 channels a day, each read every
+#     second day, ~7 minutes on a normal day. It starts no batch after minute
+#     50, so on a slow day (tracked pass 61.7 min, 2026-12-03) it yields and
+#     the job still fits its 75 minutes with the growth rollup.
+# ~8,000 of the 10,000 daily units; the tier jobs and the site use the rest.
 #
 # A run that stops early (time budget, quota) is not a failure: accounts are
 # taken least-recently-checked first, so the next run carries on from there.
 #
 # Manual runs: Actions tab -> this workflow -> Run workflow. dry_run only
-# counts what is due and samples 500 accounts; it writes nothing.
+# counts what is due and samples 500 accounts per pass; it writes nothing.
 #
 # Required repository secrets: DATABASE_URL, DIRECT_URL, YOUTUBE_API_KEY.
 
@@ -59,7 +67,8 @@ jobs:
       - name: Sweep YouTube subscriber counts
         run: |
           npx tsx --tsconfig apps/web/tsconfig.json workers/youtube-subscriber-sweep.ts \
-            --time-budget-min 60 $MODE_FLAGS
+            --time-budget-min 60 --linked-max-units 2000 --linked-time-budget-min 50 \
+            $MODE_FLAGS
 
       # The 7-day follower change on creator cards, with today's YouTube
       # counts: the daily job's own pass runs at ~07:30, before this check.
