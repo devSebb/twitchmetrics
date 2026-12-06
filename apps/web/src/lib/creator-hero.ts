@@ -131,7 +131,9 @@ export function countryLabel(value: string | null): string | null {
   const named = COUNTRY_NAMES[upper];
   if (named) return named;
   // Any other subdivision code ("ES-CT") reads as its country.
-  const code = /^[A-Z]{2}-[A-Z0-9]{1,3}$/.test(upper) ? upper.slice(0, 2) : upper;
+  const code = /^[A-Z]{2}-[A-Z0-9]{1,3}$/.test(upper)
+    ? upper.slice(0, 2)
+    : upper;
   if (!/^[A-Z]{2}$/.test(code)) return raw;
   // A two-letter value no country has is not shown: a raw "EN" in the
   // header read as a bug, not a place.
