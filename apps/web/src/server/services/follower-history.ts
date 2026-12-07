@@ -349,66 +349,63 @@ export async function getFollowerGrowth(
 }
 
 /**
- * New Followers tile: followers gained over the period on ONE platform,
- * Twitch like Stream Hatchet BI's "New Followers - Twitch" (BI has the figure
- * for Twitch channels only), YouTube for a creator without Twitch, nothing
- * ("—") for the rest.
+ * New Followers tile, as Stream Hatchet BI's "New Followers - Twitch -
+ * <channel>" (creator page, Viewership tab): per Twitch channel and UTC day,
+ * followers - startFollowers of the daily channel file (end_followers -
+ * start_followers), 0 when either is null, summed over the period's days.
+ * A channel has a row only on days it streamed, so other days add nothing.
+ * That rule matched BI on 14 of 14 day values and 6 of 6 30-day totals
+ * (QA 2026-12-05, 11-03..12-02: emiru 17,344, rubius 222,474, hasanabi
+ * 57,166, summit1g 5,519, pokimane -984, caedrel247 3,676).
  *
- * Until 2026-12-04 the tile added up every platform that happened to have a
- * reading near both ends of the period, so the platforms changed from one
- * period to the next and Instagram, TikTok or Kick steps got in (xQc 30 days
- * +823,965 against +34,635 on Twitch; IShowSpeed 30 days above 3 months).
- * It now reads the same readings as the Follower Growth chart, so the tile is
- * the chart's change over the period.
+ * Until 2026-12-06 the tile was the change in the follower count over the
+ * period (last reading minus the one before the period), which BI does not
+ * show: rubius 3M +38 % over BI, pokimane 3M -23.7K against BI's -3.3K.
  *
- * BI counts gains on stream days; our readings come from stream days too (the
- * daily file), so the figures are close but not always equal: BI's own
- * figure is not in any file we receive.
+ * Twitch only, as in BI: a creator without a Twitch channel gets no figure
+ * ("—"; until 2026-12-06 it fell back to YouTube subscribers). The creator's
+ * own Twitch channel (the header's) counts, not second channels kept on
+ * merged copies: BI charts one series per channel, and its hasanabi figure
+ * is the main channel's (57,166; adding hasanabi_waiting_room_ gave 58,276).
  */
-const NEW_FOLLOWERS_PLATFORMS: Platform[] = ["twitch", "youtube"];
-/** YouTube rounds subscriber counts from here up (three significant digits). */
-export const YOUTUBE_ROUNDED_FROM = 100_000;
-/** How far before the period the starting reading may be. */
-const BASELINE_LOOKBACK_DAYS = 120;
+export type NewFollowersDay = {
+  followers: bigint | null;
+  startFollowers: bigint | null;
+};
 
-export type FollowerGain = { gain: number | null; since: Date | null };
+/** Σ (followers - startFollowers) over channel-days with both present. */
+export function sumNewFollowers(days: NewFollowersDay[]): number {
+  let total = 0;
+  for (const day of days) {
+    if (day.followers == null || day.startFollowers == null) continue;
+    total += Number(day.followers - day.startFollowers);
+  }
+  return total;
+}
 
 /**
- * The change over [startMs, endMs): per channel, its last reading in the
- * period minus its last reading before it. Without a reading before the
- * period a channel counts only when `partial` (6M / 1Y), from its first
- * reading in the period, and `since` says so.
+ * The period's days the file covers, [startMs, endMs) as UTC midnights,
+ * from its first day on; `since` is set when the period starts before it
+ * (6M / 1Y), so the tile can say so.
  */
-export function followerGain(
-  readings: FollowerReading[],
+export function newFollowersDays(
   startMs: number,
   endMs: number,
-  partial: boolean,
-): FollowerGain {
-  const perChannel = channelDays(readings.filter((r) => r.at < endMs));
-  let gain = 0;
-  let counted = 0;
-  let since: number | null = null;
-  for (const days of perChannel.values()) {
-    const sorted = [...days].sort((a, b) => a[0] - b[0]);
-    const last = sorted.at(-1);
-    if (!last) continue;
-    const before = sorted.filter(([day]) => day < startMs).at(-1);
-    if (before) {
-      gain += last[1] - before[1];
-      counted += 1;
-      continue;
-    }
-    if (!partial || sorted.length < 2) continue;
-    const first = sorted[0]!;
-    gain += last[1] - first[1];
-    counted += 1;
-    since = since == null ? first[0] : Math.min(since, first[0]);
-  }
-  return counted === 0
-    ? { gain: null, since: null }
-    : { gain, since: since == null ? null : new Date(since) };
+): { days: Date[]; since: Date | null } {
+  const from = Math.max(dayOf(startMs), FILE_FIRST_DAY);
+  return {
+    days: daysBetween(from, dayOf(endMs - 1)),
+    since: startMs < FILE_FIRST_DAY ? new Date(FILE_FIRST_DAY) : null,
+  };
 }
+
+export type NewFollowers = {
+  /** Null without a Twitch channel (BI has no figure either). */
+  gain: number | null;
+  /** First day counted, when after the period's start (6M / 1Y). */
+  since: Date | null;
+  platform: "twitch" | null;
+};
 
 export async function getNewFollowers(
   prisma: PrismaClient,
@@ -418,37 +415,29 @@ export async function getNewFollowers(
     start: Date;
     /** UTC midnight after the last day. */
     end: Date;
-    partial: boolean;
   },
-): Promise<FollowerGain & { platform: Platform | null; approximate: boolean }> {
-  const all = await loadChannels(
-    prisma,
-    input.creatorProfileId,
-    NEW_FOLLOWERS_PLATFORMS,
+): Promise<NewFollowers> {
+  const channels = (
+    await loadChannels(prisma, input.creatorProfileId, ["twitch"])
+  ).filter((c) => c.creatorProfileId === input.creatorProfileId);
+  if (channels.length === 0) return { gain: null, since: null, platform: null };
+  const { days, since } = newFollowersDays(
+    input.start.getTime(),
+    input.end.getTime(),
   );
-  const platform: Platform | null = all.some((a) => a.platform === "twitch")
-    ? "twitch"
-    : all.some((a) => a.platform === "youtube")
-      ? "youtube"
-      : null;
-  if (!platform)
-    return { gain: null, since: null, platform: null, approximate: false };
-  const startMs = input.start.getTime();
-  const endMs = input.end.getTime();
-  const readings = await loadReadings(
-    prisma,
-    platform,
-    all.filter((a) => a.platform === platform),
-    startMs - BASELINE_LOOKBACK_DAYS * DAY_MS,
-    endMs - DAY_MS,
-  );
-  // YouTube publishes counts of 100K+ rounded to three digits (19.3M, then
-  // 19.4M), so the gain moves in steps of thousands or more: AlArabiya
-  // "+100,000" (2026-12-04). Shown with "≈" and a note.
-  const latest = readings.reduce((max, r) => Math.max(max, r.count), 0);
-  return {
-    ...followerGain(readings, startMs, endMs, input.partial),
-    platform,
-    approximate: platform === "youtube" && latest >= YOUTUBE_ROUNDED_FROM,
-  };
+  const rows =
+    days.length === 0
+      ? []
+      : await prisma.shChannelDaily.findMany({
+          where: {
+            platform: FILE_PLATFORM.twitch!,
+            platformUserId: { in: channels.map((c) => c.platformUserId) },
+            // Every day named: the file's index is (platform, date, channel).
+            date: { in: days },
+            followers: { not: null },
+            startFollowers: { not: null },
+          },
+          select: { followers: true, startFollowers: true },
+        });
+  return { gain: sumNewFollowers(rows), since, platform: "twitch" };
 }

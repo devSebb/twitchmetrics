@@ -251,48 +251,37 @@ export function StatsRow({ profile, statsContext }: StatsRowProps) {
     },
   ];
 
-  // Null when the period can't be measured (computeFollowerGain): "—",
-  // never a made-up 0.
+  // Twitch only, as in Stream Hatchet BI: null ("—") for a creator without a
+  // Twitch channel; 0 when it did not stream in the period.
   const gain = streamingStats?.followersGain ?? null;
-  // A 6M / 1Y gain that starts when tracking did, not when the period did.
+  // 6M / 1Y: the daily Twitch file starts on 2026-08-21, later than the period.
   const followersSince = streamingStats?.followersSince ?? null;
   const newFollowersInfo =
     followersSince && streamingStats
       ? withWindow(
           {
             ...CREATOR_STATS_INFO.newFollowers,
-            body: `${CREATOR_STATS_INFO.newFollowers.body} We started tracking this creator's followers after the period began, so this covers each platform from its first reading (the earliest on ${formatUtcDay(followersSince)}), not the whole period.`,
+            body: `${CREATOR_STATS_INFO.newFollowers.body} Our daily Twitch history starts on ${formatUtcDay(followersSince)}, so this covers the days from then, not the whole period.`,
           },
           `${formatUtcDay(followersSince)} – ${formatUtcDay(streamingStats.periodEnd)}`,
         )
       : info(CREATOR_STATS_INFO.newFollowers);
-  // YouTube rounds counts of 100K+ to three digits, so the change is too.
-  const approximate = gain != null && streamingStats?.followersApproximate;
   const newFollowersDef = {
     label: creatorStatLabel("newFollowers", period),
     value:
       gain == null
         ? "—"
-        : `${approximate ? "≈ " : ""}${
-            gain > 0
-              ? `+${formatNumber(gain)}`
-              : gain < 0
-                ? `-${formatNumber(Math.abs(gain))}`
-                : "0"
-          }`,
+        : gain > 0
+          ? `+${formatNumber(gain)}`
+          : gain < 0
+            ? `-${formatNumber(Math.abs(gain))}`
+            : "0",
     note:
       gain != null && followersSince
         ? `since ${formatUtcDay(followersSince)}`
-        : approximate
-          ? "YouTube rounds big counts"
-          : undefined,
+        : undefined,
     platforms: streamingStats?.followerPlatforms,
-    info: approximate
-      ? {
-          ...newFollowersInfo,
-          body: `${newFollowersInfo.body} YouTube publishes subscriber counts of 100K and more rounded to three digits, so this change is approximate.`,
-        }
-      : newFollowersInfo,
+    info: newFollowersInfo,
   };
 
   const noStreams =

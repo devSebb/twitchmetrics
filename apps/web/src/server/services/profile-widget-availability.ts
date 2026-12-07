@@ -115,9 +115,11 @@ async function hasRecentStreams(
   const where = streamHatchetIdentityWhere(
     await getStreamHatchetAccounts(prisma, profile.id),
   );
-  if (where.length === 0) return false;
   const session = await prisma.streamSessionFact.findFirst({
-    where: { OR: where },
+    // By profile too, as getRecentStreams reads them: some Kick channels have
+    // another id in Stream Hatchet's session file than our account
+    // (SwaggFace 1404642sh vs 1360429), matched to the creator by name.
+    where: { OR: [...where, { creatorProfileId: profile.id }] },
     select: { id: true },
   });
   return session !== null;

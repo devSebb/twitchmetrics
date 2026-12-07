@@ -9,6 +9,7 @@ import {
   aggregateCreatorRollups,
   aggregateShRollups,
   averageSessionAirtime,
+  biSessions,
   clipVodsToWindow,
   combineViewerStats,
   completeDayWindow,
@@ -91,20 +92,55 @@ function compareViewers(
   return order === "desc" ? right - left : left - right;
 }
 
-function dedupeStreamSessions(sessions: StreamSession[]): StreamSession[] {
-  const preferred = [...sessions].sort((left, right) => {
-    if (left.source !== right.source) {
-      return left.source === "streamhatchet" ? -1 : 1;
-    }
-    return right.startedAt.localeCompare(left.startedAt);
-  });
+/** A row and the channel (platform user id) it belongs to. */
+type ChannelStreamSession = StreamSession & { channelId: string };
 
-  const kept: StreamSession[] = [];
-  for (const session of preferred) {
-    if (kept.some((existing) => sessionsOverlap(existing, session))) continue;
-    kept.push(session);
+/**
+ * The Twitch VODs Stream Hatchet has no row for. A VOD is dropped only for
+ * an SH row of the same channel; SH rows are never dropped. Each SH row is
+ * one session of BI's Sessions tab, and two of them overlapping is normal:
+ * a creator's second channel on the same platform (caedrel and caedrel247),
+ * or a long YouTube stream next to a short one. The old rule deduped every
+ * overlapping pair on a platform, newest start first, so alarabiya's 24/7
+ * stream (one stored row since 2026-04-08) was dropped for a 2-minute stream
+ * inside it and the list showed that single April row (BI: 30 sessions in
+ * 30 days, 2026-12-03).
+ */
+function vodsWithoutShRow(
+  vods: ChannelStreamSession[],
+  shRows: ChannelStreamSession[],
+): ChannelStreamSession[] {
+  const kept: ChannelStreamSession[] = [];
+  for (const vod of [...vods].sort((a, b) =>
+    b.startedAt.localeCompare(a.startedAt),
+  )) {
+    const recorded = shRows.some(
+      (row) => row.channelId === vod.channelId && sessionsOverlap(row, vod),
+    );
+    if (recorded || kept.some((row) => sessionsOverlap(row, vod))) continue;
+    kept.push(vod);
   }
   return kept;
+}
+
+/** One export's [averageViewers, peakViewers] of a long stream, if stored. */
+function sightingOn(
+  sightingsByDay: Prisma.JsonValue | null,
+  day: string,
+): [number, number] | null {
+  if (
+    !sightingsByDay ||
+    typeof sightingsByDay !== "object" ||
+    Array.isArray(sightingsByDay)
+  ) {
+    return null;
+  }
+  const entry = (sightingsByDay as Record<string, unknown>)[day];
+  if (!Array.isArray(entry)) return null;
+  const [avg, peak] = entry;
+  return typeof avg === "number" && typeof peak === "number"
+    ? [avg, peak]
+    : null;
 }
 
 export const snapshotRouter = router({
@@ -255,7 +291,7 @@ export const snapshotRouter = router({
         ? latestTwitchFile.partitionDate.getTime() + 24 * 60 * 60 * 1000
         : null;
 
-      const sessions: StreamSession[] = videos.map((video) => {
+      const vodRows: ChannelStreamSession[] = videos.map((video) => {
         const start = new Date(video.createdAt);
         const end = new Date(start.getTime() + video.durationSeconds * 1000);
 
@@ -270,6 +306,7 @@ export const snapshotRouter = router({
         }
 
         return {
+          channelId: twitchAccount?.platformUserId ?? "",
           startedAt: start.toISOString(),
           endedAt: end.toISOString(),
           platform: "twitch",
@@ -298,53 +335,131 @@ export const snapshotRouter = router({
         streamHatchetAccounts,
       );
 
-      if (streamHatchetWhere.length > 0) {
-        const streamHatchetSessions =
-          await ctx.prisma.streamSessionFact.findMany({
-            where: { OR: streamHatchetWhere },
-            select: {
-              streamBeginsAt: true,
-              streamEndsAt: true,
-              platform: true,
-              primaryGameName: true,
-              airtimeMinutes: true,
-              averageViewers: true,
-              peakViewers: true,
-              sessionTitle: true,
-              sessionViews: true,
-            },
-            orderBy: { streamBeginsAt: "desc" },
-            take: 200,
-          });
+      const streamHatchetSessions = await ctx.prisma.streamSessionFact.findMany(
+        {
+          where: {
+            OR: [
+              ...streamHatchetWhere,
+              // Streams the import matched by name: for some Kick channels
+              // Stream Hatchet's session file has another id than our
+              // account (SwaggFace 1404642sh vs 1360429; since 2026-09-01
+              // 3,744 facts on 300 creators). The facts sit on the creator
+              // and counted in Avg Airtime, but this list, which looked
+              // them up by id only, missed them (SwaggFace: 4 rows here,
+              // 21 sessions in the 30-day tile, 2026-12-06).
+              { creatorProfileId: input.creatorProfileId },
+            ],
+          },
+          select: {
+            streamBeginsAt: true,
+            streamEndsAt: true,
+            peakViewersAt: true,
+            platform: true,
+            platformUserId: true,
+            primaryGameName: true,
+            airtimeMinutes: true,
+            averageViewers: true,
+            peakViewers: true,
+            sessionTitle: true,
+            sessionViews: true,
+            sightingsByDay: true,
+          },
+          // By end, not start: a 24/7 YouTube stream is one stored row that
+          // began months ago (alarabiya: 2026-04-08) and is still the newest.
+          orderBy: { streamEndsAt: "desc" },
+          take: 200,
+        },
+      );
 
-        sessions.push(
-          ...streamHatchetSessions.flatMap((session): StreamSession[] => {
-            const platform = internalPlatformForStreamHatchet(session.platform);
-            if (!platform) return [];
-            return [
-              {
-                startedAt: session.streamBeginsAt.toISOString(),
-                endedAt: session.streamEndsAt.toISOString(),
-                platform,
-                source: "streamhatchet",
-                game: session.primaryGameName,
-                durationMinutes: session.airtimeMinutes,
-                avgViewers: Math.round(session.averageViewers),
-                peakViewers: session.peakViewers,
-                viewerData: "measured",
-                title: session.sessionTitle,
-                viewCount: Number(session.sessionViews ?? 0n),
-                thumbnailUrl: null,
-                url: null,
-                language: null,
-              },
-            ];
-          }),
-        );
-      }
+      // Each stored stream as the sessions BI's Sessions tab lists for it
+      // (biSessions, the same cut the Avg Airtime tile uses): a stream over
+      // 73 h is a 72 h session per day on YouTube (each export's sighting)
+      // and consecutive 72 h blocks on Twitch and Kick. A YouTube sighting
+      // shows that export's own average and peak (sightingsByDay); without
+      // one, the stream's average, and its peak only on the session that
+      // holds the peak moment.
+      //
+      // One YouTube channel can run many 24/7 streams at once (lofigirl: 23
+      // in 30 days), and BI lists the channel's day as one session with the
+      // streams added (lofigirl 30 days: 43 sessions in BI, 2026-12-03; BI's
+      // YouTube hours and peak are the sum of the streams, QA 2026-11-30).
+      // Cut per stream, that day was 23 rows here; they are one row now.
+      const youtubeDays = new Map<string, ChannelStreamSession>();
+      const shRows = streamHatchetSessions.flatMap(
+        (fact): ChannelStreamSession[] => {
+          const platform = internalPlatformForStreamHatchet(fact.platform);
+          if (!platform) return [];
+          const parts = biSessions({
+            streamBeginsAt: fact.streamBeginsAt,
+            streamEndsAt: fact.streamEndsAt,
+            platform: fact.platform,
+          });
+          const whole = parts.length === 1;
+          const peakAt = fact.peakViewersAt?.getTime() ?? null;
+          return parts.flatMap(([begin, end]): ChannelStreamSession[] => {
+            const day = new Date(end - 1).toISOString().slice(0, 10);
+            const sighting =
+              !whole && platform === "youtube"
+                ? sightingOn(fact.sightingsByDay, day)
+                : null;
+            const holdsPeak =
+              whole || (peakAt !== null && peakAt >= begin && peakAt < end);
+            const avgViewers = Math.round(sighting?.[0] ?? fact.averageViewers);
+            const peakViewers =
+              sighting?.[1] ?? (holdsPeak ? fact.peakViewers : null);
+            const dayKey = `${fact.platformUserId}|${day}`;
+            const sameDay =
+              !whole && platform === "youtube"
+                ? youtubeDays.get(dayKey)
+                : undefined;
+            if (sameDay) {
+              const startMs = Math.min(Date.parse(sameDay.startedAt), begin);
+              const endMs = Math.max(Date.parse(sameDay.endedAt), end);
+              sameDay.startedAt = new Date(startMs).toISOString();
+              sameDay.endedAt = new Date(endMs).toISOString();
+              sameDay.durationMinutes = Math.round((endMs - startMs) / 60_000);
+              if (avgViewers > (sameDay.avgViewers ?? 0)) {
+                sameDay.game = fact.primaryGameName;
+                sameDay.title = fact.sessionTitle;
+              }
+              sameDay.avgViewers = (sameDay.avgViewers ?? 0) + avgViewers;
+              if (peakViewers !== null) {
+                sameDay.peakViewers = (sameDay.peakViewers ?? 0) + peakViewers;
+              }
+              return [];
+            }
+            const row: ChannelStreamSession = {
+              channelId: fact.platformUserId,
+              startedAt: new Date(begin).toISOString(),
+              endedAt: new Date(end).toISOString(),
+              platform,
+              source: "streamhatchet",
+              game: fact.primaryGameName,
+              durationMinutes: whole
+                ? fact.airtimeMinutes
+                : Math.round((end - begin) / 60_000),
+              avgViewers,
+              peakViewers,
+              viewerData: "measured",
+              title: fact.sessionTitle,
+              viewCount: whole ? Number(fact.sessionViews ?? 0n) : 0,
+              thumbnailUrl: null,
+              url: null,
+              language: null,
+            };
+            if (!whole && platform === "youtube") youtubeDays.set(dayKey, row);
+            return [row];
+          });
+        },
+      );
+
+      const sessions: StreamSession[] = [
+        ...shRows,
+        ...vodsWithoutShRow(vodRows, shRows),
+      ].map(({ channelId: _channelId, ...session }) => session);
 
       // Sort
-      const sorted = dedupeStreamSessions(sessions).sort((a, b) => {
+      const sorted = sessions.sort((a, b) => {
         switch (input.sortBy) {
           case "date":
             return input.sortOrder === "desc"
@@ -514,15 +629,14 @@ export const snapshotRouter = router({
         snapshotViewer.platforms,
       );
 
-      // New Followers: Twitch only like BI, YouTube for creators without
-      // Twitch, from the Follower Growth chart's readings
-      // (follower-history.ts). 6M / 1Y may fall back to a labelled
-      // "since <date>" gain: most tracking is younger than those windows.
+      // New Followers as BI: Σ per Twitch channel and day of the window of
+      // end - start followers from the daily file (follower-history.ts);
+      // none without Twitch. 6M / 1Y count from the file's first day
+      // ("since <date>").
       const newFollowers = await getNewFollowers(ctx.prisma, {
         creatorProfileId: input.creatorProfileId,
         start: window.start,
         end: window.end,
-        partial: days >= 180,
       });
       const followersGain = newFollowers.gain;
       const platformsWithFollowerData: Platform[] =
@@ -530,7 +644,6 @@ export const snapshotRouter = router({
           ? [newFollowers.platform]
           : [];
       const followersSince = newFollowers.since;
-      const followersApproximate = newFollowers.approximate;
 
       // Airtime from Twitch Videos API
       let airTimeSeconds: number | null = null;
@@ -783,12 +896,10 @@ export const snapshotRouter = router({
         ...totals,
         avgAirTimeSeconds,
         streamCount,
-        // Null when no platform has a reading near both window edges.
+        // Null when the creator has no Twitch channel.
         followersGain,
-        // YouTube's rounded counts: the gain is approximate ("≈").
-        followersApproximate,
         followerPlatforms: platformsWithFollowerData,
-        // Set when the gain starts after the period does (tracking began later).
+        // Set when the period starts before the daily file does (6M / 1Y).
         followersSince: followersSince?.toISOString() ?? null,
         // UTC midnights of the first and last day, both inclusive.
         periodStart: since.toISOString(),

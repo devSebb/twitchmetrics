@@ -285,7 +285,7 @@ const BI_TWITCH_BLOCK_MS = BI_SESSION_WINDOW_DAYS * DAY_MS;
  * creators of the 2026-12-03 QA: 186 of 189 Avg Airtime cells within 5 % of
  * BI (179 before), only the 9 cells with a Twitch marathon changed.
  */
-function biSessions(span: SessionSpan): [number, number][] {
+export function biSessions(span: SessionSpan): [number, number][] {
   const begin = span.streamBeginsAt.getTime();
   const end = span.streamEndsAt.getTime();
   if (end - begin <= BI_LONG_SESSION_MS) return [[begin, end]];
