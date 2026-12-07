@@ -638,6 +638,29 @@ async function snapshotOneProfile(
   return { processed, errors, resumed };
 }
 
+/**
+ * The creator's name follows a channel rename, and nothing else: only while
+ * the name is still the channel's handle (the account's stored username,
+ * read before this snapshot updates it) and the new display name is more
+ * than a change of case. Names come from Stream Hatchet's contacts, as BI
+ * shows them ("Auron" for auronplay, "CaseOh" for caseoh_); until
+ * 2026-12-07 every Twitch/TikTok snapshot put the channel's display name
+ * back, undoing them within 6 hours on the biggest creators.
+ */
+async function followChannelRename(
+  creatorProfileId: string,
+  accountId: string,
+  freshDisplayName: string,
+): Promise<void> {
+  await prisma.$executeRaw`
+    UPDATE "CreatorProfile" AS p
+    SET "displayName" = ${freshDisplayName}, "updatedAt" = now()
+    FROM "PlatformAccount" AS a
+    WHERE p.id = ${creatorProfileId}::uuid AND a.id = ${accountId}::uuid
+      AND lower(p."displayName") = lower(a."platformUsername")
+      AND lower(p."displayName") <> lower(${freshDisplayName})`;
+}
+
 export async function snapshotPlatformAccount(
   creatorProfileId: string,
   account: {
@@ -742,13 +765,19 @@ export async function snapshotPlatformAccount(
       const profileUpdate: Record<string, string> = {};
       if (freshBio !== null) profileUpdate.bio = freshBio;
       if (freshAvatar !== null) profileUpdate.avatarUrl = freshAvatar;
-      if (freshDisplayName !== null)
-        profileUpdate.displayName = freshDisplayName;
-
-      await prisma.creatorProfile.update({
-        where: { id: creatorProfileId },
-        data: profileUpdate,
-      });
+      if (Object.keys(profileUpdate).length > 0) {
+        await prisma.creatorProfile.update({
+          where: { id: creatorProfileId },
+          data: profileUpdate,
+        });
+      }
+      if (freshDisplayName !== null) {
+        await followChannelRename(
+          creatorProfileId,
+          account.id,
+          freshDisplayName,
+        );
+      }
     }
 
     // Keep PlatformAccount.platformUsername in sync with the Twitch login
@@ -780,13 +809,19 @@ export async function snapshotPlatformAccount(
       const profileUpdate: Record<string, string> = {};
       if (freshBio !== null) profileUpdate.bio = freshBio;
       if (freshAvatar !== null) profileUpdate.avatarUrl = freshAvatar;
-      if (freshDisplayName !== null)
-        profileUpdate.displayName = freshDisplayName;
-
-      await prisma.creatorProfile.update({
-        where: { id: creatorProfileId },
-        data: profileUpdate,
-      });
+      if (Object.keys(profileUpdate).length > 0) {
+        await prisma.creatorProfile.update({
+          where: { id: creatorProfileId },
+          data: profileUpdate,
+        });
+      }
+      if (freshDisplayName !== null) {
+        await followChannelRename(
+          creatorProfileId,
+          account.id,
+          freshDisplayName,
+        );
+      }
     }
 
     if (
