@@ -74,10 +74,15 @@
  * on 2+ of our canonical profiles is merged onto one, with guards against
  * contacts that hold someone else's account. See mergeSplitContacts().
  *
+ * --social-links ends by removing link-only accounts whose channel is in no
+ * contact of the export any more (removeLinksGoneFromExport). Alone, against
+ * an export already in --work-dir:
+ *   pnpm worker:streamhatchet-social -- --remove-gone-links --snapshot <name> [--backup <file>] [--write]
+ *
  * Flags: --write --sample --snapshot <name> --limit <n> --work-dir <path>
  *        --aws-profile <name> --bio-max-len <n> --skip-extract --social-links
  *        --refresh-followers --demographics --merge-split-contacts
- *        --backup <file> --pairs-file <csv>
+ *        --remove-gone-links --backup <file> --pairs-file <csv>
  *
  * NOTE: --social-links needs a FRESH extract (all 6 platforms). Don't combine it
  * with --skip-extract against a parquet extracted before social platforms existed.
@@ -183,6 +188,9 @@ type Config = {
   // also rejects some genuine accounts under another handle; review
   // rejected-links.csv (attached_before = yes) first.
   removeRejectedLinks: boolean;
+  // Only remove the links whose channel left every contact of the export
+  // (the last step of --social-links), against --work-dir's sp.parquet.
+  removeGoneLinks: boolean;
   // Limit the merge+enrich or --social-links run to these Stream Hatchet
   // contact ids (comma separated). The merge mode is hard to undo and some
   // contacts group unrelated creators, so merge a reviewed list, not all.
@@ -232,6 +240,7 @@ function parseConfig(): Config {
     skipExtract: args.includes("--skip-extract"),
     socialLinks: args.includes("--social-links"),
     removeRejectedLinks: args.includes("--remove-rejected-links"),
+    removeGoneLinks: args.includes("--remove-gone-links"),
     contactIds: argValue("--contact-ids")
       ? new Set(
           (argValue("--contact-ids") as string)
@@ -1029,6 +1038,168 @@ async function removeStaleLinks(
     );
   }
   log("info", "Links attached before and now rejected: removed", { removed });
+}
+
+/** Above this share of all link rows, the export looks cut short: remove none. */
+const GONE_LINKS_MAX_SHARE = 0.02;
+
+/**
+ * Link-only accounts whose channel is in no contact of the export any more,
+ * with the follower readings this job wrote for them.
+ *
+ * WHY (identity check of 2026-12-05): the weekly run refreshes a link while
+ * the creator's contact still lists a channel on that platform, and left it
+ * in place forever once the contact dropped it. BI lists only the contact's
+ * channels, so these inflated our header totals: 1,372 links on listed
+ * creators in the 2026-12-05 export (frei-gilson-som-do-monte-oficial's
+ * TikTok freigilson_ 407,700, windah-basudara's clip account
+ * windahbasudara_klip 25,000; 785 last copied 2026-09-01). A channel filed
+ * under another contact stays (Stream Hatchet's duplicate contacts: telefe's
+ * TikTok sits under its Gran Hermano contact).
+ *
+ * Runs after the links are refreshed, so a link moved to the contact's new
+ * channel is kept. Only on a full run (not --sample, --limit or
+ * --contact-ids), and not when more than GONE_LINKS_MAX_SHARE of all links
+ * would go. With --write, every removed row and reading is saved first
+ * (--backup, else <work-dir>/links-gone-backup-<time>.json).
+ */
+async function removeLinksGoneFromExport(config: Config): Promise<void> {
+  if (config.sample || config.limit || config.contactIds) {
+    log("info", "Links gone from the export: not checked on a partial run");
+    return;
+  }
+  const linksPath = `${config.workDir}/link-accounts.csv`;
+  const lines = ["id,platform,user_id"];
+  let cursor: string | null = null;
+  for (;;) {
+    const after: string | null = cursor;
+    const rows: { id: string; platform: Platform; platformUserId: string }[] =
+      await withRetry(() =>
+        prisma.platformAccount.findMany({
+          where: { discoverySource: DISCOVERY_SOURCE, isOAuthConnected: false },
+          select: { id: true, platform: true, platformUserId: true },
+          orderBy: { id: "asc" },
+          take: 50_000,
+          ...(after ? { skip: 1, cursor: { id: after } } : {}),
+        }),
+      );
+    if (rows.length === 0) break;
+    for (const r of rows) {
+      lines.push(
+        `${r.id},${r.platform},"${r.platformUserId.replace(/"/g, '""').replace(/[\r\n]/g, " ")}"`,
+      );
+    }
+    cursor = rows[rows.length - 1]!.id;
+    if (rows.length < 50_000) break;
+  }
+  writeFileSync(linksPath, lines.join("\n"));
+  const total = lines.length - 1;
+  const gonePath = `${config.workDir}/links-gone.csv`;
+  duckdb(
+    `SET temp_directory = '${config.workDir}/duckdb-tmp';
+    COPY (
+      SELECT l.id FROM read_csv('${linksPath}', header = true, all_varchar = true) l
+      WHERE NOT EXISTS (
+        SELECT 1 FROM read_parquet('${config.workDir}/sp.parquet') s
+        WHERE s.contact_id IS NOT NULL AND s.platform = l.platform AND s.user_id = l.user_id)
+    ) TO '${gonePath}' (HEADER);`,
+    config.awsProfile,
+  );
+  const goneIds = readFileSync(gonePath, "utf8")
+    .split("\n")
+    .slice(1)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  if (goneIds.length > GONE_LINKS_MAX_SHARE * total) {
+    log("warn", "Links gone from the export: too many, none removed", {
+      links: total,
+      gone: goneIds.length,
+    });
+    return;
+  }
+  const gone: Prisma.PlatformAccountGetPayload<object>[] = [];
+  for (let i = 0; i < goneIds.length; i += READ_CHUNK) {
+    const ids = goneIds.slice(i, i + READ_CHUNK);
+    gone.push(
+      ...(await withRetry(() =>
+        prisma.platformAccount.findMany({ where: { id: { in: ids } } }),
+      )),
+    );
+  }
+  const readingsWhere = (rows: typeof gone) => ({
+    OR: rows.map((r) => ({
+      creatorProfileId: r.creatorProfileId,
+      platform: r.platform,
+    })),
+    extendedMetrics: {
+      path: ["SOURCE"],
+      equals: SOCIAL_LINKS_SNAPSHOT_SOURCE,
+    },
+  });
+  const byPlatform: Record<string, number> = {};
+  for (const r of gone)
+    byPlatform[r.platform] = (byPlatform[r.platform] ?? 0) + 1;
+  log("info", "Links gone from the export", {
+    links: total,
+    gone: gone.length,
+    byPlatform,
+    examples: gone
+      .slice(0, 10)
+      .map((r) => `${r.platform} ${r.platformUsername} (${r.followerCount})`),
+    file: gonePath,
+  });
+  if (!config.write || gone.length === 0) return;
+
+  const readings: Prisma.MetricSnapshotGetPayload<object>[] = [];
+  for (let i = 0; i < gone.length; i += 500) {
+    readings.push(
+      ...(await withRetry(() =>
+        prisma.metricSnapshot.findMany({
+          where: readingsWhere(gone.slice(i, i + 500)),
+        }),
+      )),
+    );
+  }
+  const backupPath =
+    config.backupPath ??
+    `${config.workDir}/links-gone-backup-${new Date().toISOString().replace(/[:.]/g, "-")}.json`;
+  writeFileSync(
+    backupPath,
+    JSON.stringify({ accounts: gone, readings }, (_k, v) =>
+      typeof v === "bigint" ? v.toString() : v,
+    ),
+  );
+  let removed = 0;
+  let readingsRemoved = 0;
+  for (let i = 0; i < gone.length; i += 500) {
+    const batch = gone.slice(i, i + 500);
+    const [r, a] = await withRetry(() =>
+      prisma.$transaction([
+        prisma.metricSnapshot.deleteMany({ where: readingsWhere(batch) }),
+        prisma.platformAccount.deleteMany({
+          where: {
+            id: { in: batch.map((b) => b.id) },
+            discoverySource: DISCOVERY_SOURCE,
+            isOAuthConnected: false,
+          },
+        }),
+      ]),
+    );
+    readingsRemoved += r.count;
+    removed += a.count;
+  }
+  const profileIds = [...new Set(gone.map((r) => r.creatorProfileId))];
+  for (let i = 0; i < profileIds.length; i += READ_CHUNK) {
+    await withRetry(() =>
+      recomputeCreatorAggregatesMany(profileIds.slice(i, i + READ_CHUNK)),
+    );
+  }
+  log("info", "Links gone from the export: removed", {
+    removed,
+    readingsRemoved,
+    profiles: profileIds.length,
+    backup: backupPath,
+  });
 }
 
 function reachToBigInt(reach: number | null): bigint | null {
@@ -2610,7 +2781,9 @@ function splitForeignReason(
 
 function csvCell(value: unknown): string {
   const s = value == null ? "" : String(value);
-  return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""').replace(/\n/g, " ")}"` : s;
+  return /[",\n]/.test(s)
+    ? `"${s.replace(/"/g, '""').replace(/\n/g, " ")}"`
+    : s;
 }
 
 /**
@@ -2632,8 +2805,7 @@ async function readKickPairs(path: string): Promise<SplitGroup[]> {
     col(r, "sh_profile"),
     col(r, "channel_id_profile"),
   ]);
-  const found: { id: string; slug: string; mergedIntoId: string | null }[] =
-    [];
+  const found: { id: string; slug: string; mergedIntoId: string | null }[] = [];
   for (let i = 0; i < slugs.length; i += READ_CHUNK) {
     const chunk = slugs.slice(i, i + READ_CHUNK);
     found.push(
@@ -2779,7 +2951,10 @@ async function mergeSplitContacts(
   for (const c of candidates) {
     let canonical = c.members[0]!;
     for (const m of c.members.slice(1)) {
-      if (pickCanonical(canonical.profile, m.profile).canonical.id === m.profile.id)
+      if (
+        pickCanonical(canonical.profile, m.profile).canonical.id ===
+        m.profile.id
+      )
         canonical = m;
     }
     const shared = c.members.some(
@@ -3028,9 +3203,7 @@ async function mergeSplitContacts(
   // A survivor may now hold two creator rows (its own contact's and the
   // absorbed one's). Keep the one the import would: most of the contact's
   // watch time on the profile, then the bigger contact, then the lower id.
-  const touched = [
-    ...new Set(backup.liveMetricMoved.map((r) => r.to)),
-  ];
+  const touched = [...new Set(backup.liveMetricMoved.map((r) => r.to))];
   for (let i = 0; i < touched.length; i += TOUCH_BATCH) {
     const chunk = touched.slice(i, i + TOUCH_BATCH);
     const rows = await withRetry(() =>
@@ -3267,10 +3440,11 @@ async function main() {
     config.refreshFollowers,
     config.demographics,
     config.mergeSplitContacts,
+    config.removeGoneLinks,
   ].filter(Boolean).length;
   if (modeFlags > 1) {
     throw new Error(
-      "--social-links, --refresh-followers, --demographics and --merge-split-contacts are separate runs — pass one at a time.",
+      "--social-links, --refresh-followers, --demographics, --merge-split-contacts and --remove-gone-links are separate runs — pass one at a time.",
     );
   }
 
@@ -3285,7 +3459,9 @@ async function main() {
           ? "demographics"
           : config.mergeSplitContacts
             ? "merge-split-contacts"
-            : "merge+enrich",
+            : config.removeGoneLinks
+              ? "remove-gone-links"
+              : "merge+enrich",
     write: config.write,
     sample: config.sample,
     limit: config.limit,
@@ -3305,6 +3481,22 @@ async function main() {
       extractSocialProfiles(config, snapshot);
     }
     await refreshFollowersFromExport(config, snapshot);
+    if (!config.write) {
+      log("info", "Dry run complete — pass --write to apply.");
+    }
+    await prisma.$disconnect();
+    return;
+  }
+
+  // Only the removal of links gone from the export (the last step of
+  // --social-links), against the export already in the work dir.
+  if (config.removeGoneLinks) {
+    if (!existsSync(`${config.workDir}/sp.parquet`)) {
+      throw new Error(
+        `--remove-gone-links needs ${config.workDir}/sp.parquet (run --social-links once).`,
+      );
+    }
+    await removeLinksGoneFromExport(config);
     if (!config.write) {
       log("info", "Dry run complete — pass --write to apply.");
     }
@@ -3397,6 +3589,7 @@ async function main() {
 
   if (config.socialLinks) {
     await attachSocialLinks(plan, config, snapshot);
+    await removeLinksGoneFromExport(config);
   } else {
     await applyPlan(plan, config);
   }
