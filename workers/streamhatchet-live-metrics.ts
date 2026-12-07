@@ -24,6 +24,17 @@
  *     on 40 of 46). The usable flags are always true.
  * Platform rows are not kept: nothing reads them yet.
  *
+ * YouTube channels running several streams at once: the file counts them as
+ * one, BI adds them up (2026-12-06: lofigirl 30-day average 12,391 in the
+ * file, 27.1K in BI; tay, chloe-sims, tempodotco likewise). Their channel
+ * rows and their contact's creator row take hours, average and peak from the
+ * channel's per-minute series in ShChannelDaily instead, which equals BI
+ * (youtube-concurrent.ts). That series is imported by the profile_game step
+ * of the daily job, which can finish after this one starts (2026-12-06:
+ * 08:39 vs 08:33 UTC), so the import waits for the day's YouTube profile
+ * file (--youtube-wait-minutes) and keeps the file's figures if it never
+ * comes.
+ *
  * The day lands at about 07:35 UTC for the day before. Stream Hatchet keeps
  * 15 days; we keep one, since the daily files can rebuild any window.
  *
@@ -41,6 +52,9 @@
  *   --profile P     AWS CLI profile (default streamhatchet-readonly;
  *                   "" = credentials from the environment, as on GitHub)
  *   --work-dir DIR  scratch directory (default /tmp/sh-live-metrics)
+ *   --youtube-wait-minutes N  how long to wait for the day's YouTube
+ *                   profile file import (default 45; dry runs do not wait)
+ *   --no-youtube-series  keep the file's YouTube figures as they are
  */
 
 import { PrismaClient, type Prisma } from "@prisma/client";
@@ -54,6 +68,12 @@ import {
   writeFileSync,
 } from "node:fs";
 import { canonicalProfileId } from "../apps/web/src/server/services/identity/canonical-profile";
+import {
+  LIVE_WINDOW_DAYS,
+  YoutubeConcurrentCorrector,
+  type ChannelSeries,
+  type LiveMetricRow,
+} from "../apps/web/src/server/services/streamhatchet/youtube-concurrent";
 
 const prisma = new PrismaClient();
 const args = process.argv.slice(2);
@@ -90,6 +110,11 @@ const force = args.includes("--force");
 const awsProfile = argValue("--profile") ?? "streamhatchet-readonly";
 const workDir = argValue("--work-dir") ?? "/tmp/sh-live-metrics";
 const partLimit = Number.parseInt(argValue("--parts") ?? "0", 10);
+const youtubeSeries = !args.includes("--no-youtube-series");
+const youtubeWaitMinutes = Number.parseInt(
+  argValue("--youtube-wait-minutes") ?? "45",
+  10,
+);
 
 function awsEnv(): NodeJS.ProcessEnv {
   return awsProfile ? { ...process.env, AWS_PROFILE: awsProfile } : process.env;
@@ -405,8 +430,124 @@ function toData(row: KeptRow, day: Date): Prisma.ShLiveMetricCreateManyInput {
   };
 }
 
+// ─── YouTube concurrent streams ──────────────────────────────────────────────
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * True once the daily job has imported the day's YouTube profile file (the
+ * per-minute series the correction reads). Waits up to `minutes` for it.
+ */
+async function youtubeSeriesReady(date: string, minutes: number) {
+  const [y, m, d] = date.split("-");
+  const key = `channels/yt/profile_game/day/year=${y}/month=${m}/day=${d}/`;
+  const deadline = Date.now() + minutes * 60_000;
+  for (;;) {
+    const row = await withRetry(() =>
+      prisma.streamHatchetSourceObject.findUnique({
+        where: { bucket_key: { bucket: BUCKET, key } },
+        select: { status: true },
+      }),
+    );
+    if (row?.status === "completed") return true;
+    if (Date.now() >= deadline) return false;
+    log("Waiting for the day's YouTube profile file import", {
+      date,
+      status: row?.status ?? "not started",
+    });
+    await new Promise((r) => setTimeout(r, 60_000));
+  }
+}
+
+/**
+ * Every YouTube channel's per-minute series summed over each window ending
+ * on `day` (ShChannelDaily: minutes watched and the day's highest minute).
+ * ~430,000 channels in 90 days; ~50 s.
+ */
+async function loadYoutubeSeries(
+  day: Date,
+): Promise<Map<string, ChannelSeries>> {
+  const from = (w: keyof typeof LIVE_WINDOW_DAYS) =>
+    new Date(day.getTime() - (LIVE_WINDOW_DAYS[w] - 1) * DAY_MS)
+      .toISOString()
+      .slice(0, 10);
+  const last = day.toISOString().slice(0, 10);
+  const rows = await withRetry(
+    () =>
+      prisma.$queryRaw<
+        {
+          id: string;
+          mw7: number | null;
+          pk7: number | null;
+          mw30: number | null;
+          pk30: number | null;
+          mw90: number | null;
+          pk90: number | null;
+        }[]
+      >`
+      SELECT "platformUserId" AS id,
+        (sum("minutesWatched") FILTER (WHERE date >= ${from("7d")}::date))::float8 AS mw7,
+        max("peakViewers") FILTER (WHERE date >= ${from("7d")}::date) AS pk7,
+        (sum("minutesWatched") FILTER (WHERE date >= ${from("30d")}::date))::float8 AS mw30,
+        max("peakViewers") FILTER (WHERE date >= ${from("30d")}::date) AS pk30,
+        sum("minutesWatched")::float8 AS mw90,
+        max("peakViewers") AS pk90
+      FROM "ShChannelDaily"
+      WHERE platform = 'yt' AND date >= ${from("90d")}::date AND date <= ${last}::date
+      GROUP BY 1`,
+  );
+  const series = new Map<string, ChannelSeries>();
+  const pick = (mw: number | null, pk: number | null) =>
+    mw && mw > 0 ? { hoursWatched: mw / 60, peakViewers: pk ?? 0 } : undefined;
+  for (const r of rows) {
+    series.set(r.id, {
+      "7d": pick(r.mw7, r.pk7),
+      "30d": pick(r.mw30, r.pk30),
+      "90d": pick(r.mw90, r.pk90),
+    });
+  }
+  return series;
+}
+
+/** The correction for the day, or null when it is off or the series is not there. */
+async function youtubeCorrector(
+  date: string,
+  path: string,
+): Promise<YoutubeConcurrentCorrector | null> {
+  if (!youtubeSeries) return null;
+  if (!(await youtubeSeriesReady(date, write ? youtubeWaitMinutes : 0))) {
+    log(
+      "WARNING: the day's YouTube profile file is not imported; YouTube concurrent streams keep the file's figures",
+      { date },
+    );
+    return null;
+  }
+  const started = Date.now();
+  const corrector = new YoutubeConcurrentCorrector(
+    await loadYoutubeSeries(new Date(`${date}T00:00:00Z`)),
+  );
+  for await (const line of readLines(path)) {
+    corrector.addChannel(JSON.parse(line) as LiveMetricRow);
+  }
+  log("YouTube concurrent streams", {
+    seconds: Math.round((Date.now() - started) / 1000),
+    channelWindows: corrector.stats.channelWindows,
+    extraHours: Object.fromEntries(
+      Object.entries(corrector.stats.extraHours).map(([w, h]) => [
+        w,
+        Math.round(h),
+      ]),
+    ),
+  });
+  return corrector;
+}
+
 /** Stores the day whole. Readers only see it once it is marked completed. */
-async function writeDay(path: string, day: Date): Promise<number> {
+async function writeDay(
+  path: string,
+  day: Date,
+  corrector: YoutubeConcurrentCorrector | null,
+): Promise<number> {
   await withRetry(() =>
     prisma.shLiveMetric.deleteMany({ where: { date: day } }),
   );
@@ -423,7 +564,8 @@ async function writeDay(path: string, day: Date): Promise<number> {
     ).count;
   };
   for await (const line of readLines(path)) {
-    batch.push(toData(JSON.parse(line) as KeptRow, day));
+    const row = JSON.parse(line) as KeptRow;
+    batch.push(toData(corrector ? corrector.apply(row) : row, day));
     if (batch.length >= INSERT_BATCH) await flush();
   }
   await flush();
@@ -482,8 +624,27 @@ async function main() {
     seconds: Math.round((Date.now() - started) / 1000),
     ...totals,
   });
+  const corrector = await youtubeCorrector(date, `${dir}/rows.jsonl`);
   if (!write) {
-    log("Dry run, nothing written", { rowsFile: `${dir}/rows.jsonl` });
+    // The rows the correction changes, before and after, for checking.
+    const changedPath = `${dir}/youtube-corrected.jsonl`;
+    if (corrector) {
+      const changed: string[] = [];
+      for await (const line of readLines(`${dir}/rows.jsonl`)) {
+        const row = JSON.parse(line) as KeptRow;
+        const fixed = corrector.apply(row);
+        if (fixed !== row) changed.push(JSON.stringify({ file: row, fixed }));
+      }
+      writeFileSync(changedPath, changed.join("\n"));
+      log("YouTube concurrent streams, creator rows", {
+        creatorWindows: corrector.stats.creatorWindows,
+        changedRows: changed.length,
+      });
+    }
+    log("Dry run, nothing written", {
+      rowsFile: `${dir}/rows.jsonl`,
+      ...(corrector ? { changedFile: changedPath } : {}),
+    });
     await prisma.$disconnect();
     return;
   }
@@ -512,7 +673,7 @@ async function main() {
     }),
   );
   try {
-    const written = await writeDay(`${dir}/rows.jsonl`, day);
+    const written = await writeDay(`${dir}/rows.jsonl`, day, corrector);
     await withRetry(() =>
       prisma.streamHatchetSourceObject.update({
         where: { id: sourceObject.id },
@@ -521,7 +682,11 @@ async function main() {
           rowCount: totals.liveRows,
           importedRows: written,
           lastImportedAt: new Date(),
-          metadata: { ...totals, files: files.length },
+          metadata: {
+            ...totals,
+            files: files.length,
+            youtubeConcurrent: corrector?.stats ?? null,
+          },
         },
       }),
     );
