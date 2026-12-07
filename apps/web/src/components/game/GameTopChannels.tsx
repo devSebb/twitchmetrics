@@ -159,32 +159,8 @@ export function GameTopChannels({
 
   return (
     <div className="grid gap-12 lg:grid-cols-2 lg:gap-16">
-      {/* Fastest Growing */}
-      <div className="min-w-0">
-        <div className="mb-5 flex flex-wrap items-baseline justify-between gap-3">
-          <h3 className="flex items-center gap-2 text-xl font-bold tracking-tight text-n-ink">
-            Emerging Channels
-            <InfoTip info={GAME_INFO.emerging} />
-          </h3>
-          <span className="text-xs text-n-slate">
-            Started recently or growing
-          </span>
-        </div>
-        <div className="space-y-0.5">
-          {emerging.length === 0 ? (
-            <p className="text-sm text-n-slate">No data available</p>
-          ) : (
-            emerging.map((ch) => <ChannelRow key={ch.id} channel={ch} />)
-          )}
-        </div>
-        {emerging.length > 0 && (
-          <div className="mt-3">
-            <SyncStatus lastSyncedAt={latestUpdate(emerging)} />
-          </div>
-        )}
-      </div>
-
-      {/* Most Watched */}
+      {/* Most Watched first, then Emerging, each up to 6 rows so the two
+          cards are the same height (2026-12-07). */}
       <div className="min-w-0">
         <div className="mb-5 flex flex-wrap items-baseline justify-between gap-3">
           <h3 className="flex items-center gap-2 text-xl font-bold tracking-tight text-n-ink">
@@ -229,6 +205,30 @@ export function GameTopChannels({
               See the 30-day top 50
             </Link>
           </p>
+        )}
+      </div>
+      {/* Emerging */}
+      <div className="min-w-0">
+        <div className="mb-5 flex flex-wrap items-baseline justify-between gap-3">
+          <h3 className="flex items-center gap-2 text-xl font-bold tracking-tight text-n-ink">
+            Emerging Channels
+            <InfoTip info={GAME_INFO.emerging} />
+          </h3>
+          <span className="text-xs text-n-slate">
+            Started recently or growing
+          </span>
+        </div>
+        <div className="space-y-0.5">
+          {emerging.length === 0 ? (
+            <p className="text-sm text-n-slate">No data available</p>
+          ) : (
+            emerging.map((ch) => <ChannelRow key={ch.id} channel={ch} />)
+          )}
+        </div>
+        {emerging.length > 0 && (
+          <div className="mt-3">
+            <SyncStatus lastSyncedAt={latestUpdate(emerging)} />
+          </div>
         )}
       </div>
     </div>

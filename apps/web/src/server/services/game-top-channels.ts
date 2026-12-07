@@ -112,7 +112,9 @@ export function selectDisplayTopChannels<T extends TopChannelLike>(
         channel.category === "fastest_growing",
     )
     .sort((left, right) => right.avgViewers - left.avgViewers)
-    .slice(0, 5);
+    // As many rows as the Most Watched card next to it (6), so the two cards
+    // are the same height.
+    .slice(0, 6);
 
   return [...mostWatched, ...emerging];
 }

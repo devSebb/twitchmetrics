@@ -146,7 +146,7 @@ describe("selectDisplayTopChannels", () => {
     ]);
   });
 
-  it("returns six most watched then five emerging, each by viewers now", () => {
+  it("returns six most watched then six emerging, each by viewers now", () => {
     const mostWatched = Array.from({ length: 8 }, (_, index) =>
       row(`top${index}`, { avgViewers: 1_000 + index }),
     );
@@ -171,6 +171,7 @@ describe("selectDisplayTopChannels", () => {
       "new4",
       "new3",
       "new2",
+      "new1",
     ]);
   });
 });
