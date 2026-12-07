@@ -374,28 +374,122 @@ describe("averageSessionAirtime", () => {
   it("counts a 24/7 stream as one 72 h session per day, like BI", () => {
     // Live since April and still live after the window. The sessions of
     // 6 to 12 Nov end inside it, and those of 13 and 14 Nov began inside it
-    // (11 and 12 Nov): nine, all 72 h but the last, cut a minute short.
+    // (11 and 12 Nov): nine. A YouTube stream is averaged once, at its
+    // newest session (12-14 Nov, a minute short of 72 h).
     const result = averageSessionAirtime(
       [span("2026-04-08T00:00:00Z", "2026-11-14T23:59:00Z")],
       week,
     );
-    expect(result).toEqual({
-      sessions: 9,
-      meanSeconds: Math.round((9 * 72 * 3600 - 60) / 9),
-    });
+    expect(result).toEqual({ sessions: 9, meanSeconds: 72 * 3600 - 60 });
   });
 
-  it("lets a 24/7 stream's first days grow up to 72 h", () => {
-    // Began 8 Nov 12:00, ended 12 Nov 06:00 (90 h): 12 h, 36 h, 60 h, 72 h
-    // and a last one from 10 Nov to its end, 54 h.
+  it("starts a long YouTube stream's sessions at its first export, two days in", () => {
+    // Began 8 Nov 12:00, ended 12 Nov 06:00 (90 h). The raw files show such
+    // a stream first on its third day (HotSpanish Vlogs, 2026-11-12): 60 h
+    // (8 Nov 12:00 - 11 Nov), 72 h (9-11 Nov), 54 h (10 Nov - its end).
     const result = averageSessionAirtime(
       [span("2026-11-08T12:00:00Z", "2026-11-12T06:00:00Z")],
       week,
     );
+    expect(result).toEqual({ sessions: 3, meanSeconds: 54 * 3600 });
+  });
+
+  // BI Viewership tab, 6 Nov - 5 Dec 2026, against Stream Hatchet's raw
+  // daily files: a channel's own 24/7 stream next to its other streams.
+  it("averages a YouTube stream once next to the channel's other streams (C5N)", () => {
+    const month = completeDayWindow(30, new Date("2026-12-05T00:00:00Z"));
+    const c5n = { platform: "yt", platformUserId: "UCFgk2Q2mVO1BklRQhSv6p0w" };
+    const result = averageSessionAirtime(
+      [
+        {
+          ...span("2026-04-08T00:00:00Z", "2026-12-05T23:59:00Z"),
+          ...c5n,
+          platformVideoId: "rZtTUCxpPuI",
+        },
+        {
+          ...span("2026-11-15T00:24:00Z", "2026-11-15T04:10:00Z"),
+          ...c5n,
+          platformVideoId: "WyF-lYxtZ-k",
+        },
+        {
+          ...span("2026-11-15T20:42:00Z", "2026-11-16T02:55:00Z"),
+          ...c5n,
+          platformVideoId: "gEOG-VOQDF4",
+        },
+      ],
+      month,
+    );
+    // BI: 32 sessions, 27h19m. The mean of the 32 sessions was 67h48m.
     expect(result).toEqual({
-      sessions: 5,
-      meanSeconds: ((12 + 36 + 60 + 72 + 54) * 3600) / 5,
+      sessions: 32,
+      meanSeconds: Math.round(((4319 + 226 + 373) * 60) / 3),
     });
+  });
+
+  it("keeps every session of a 24/7 channel of its own at 72 h (TheBurntPeanut)", () => {
+    const month = completeDayWindow(30, new Date("2026-12-05T00:00:00Z"));
+    const result = averageSessionAirtime(
+      [
+        {
+          ...span("2026-04-08T00:00:00Z", "2026-12-05T23:59:00Z"),
+          platform: "yt",
+          platformUserId: "247-channel",
+          platformVideoId: "9mje8irnVH0",
+        },
+        {
+          ...span("2026-11-10T20:00:00Z", "2026-11-11T02:00:00Z"),
+          platform: "twitch",
+          platformUserId: "main",
+          airtimeMinutes: 358,
+        },
+      ],
+      month,
+    );
+    // 30 sessions of 4,319 min on the 24/7 channel, one of 358 on Twitch.
+    expect(result).toEqual({
+      sessions: 31,
+      meanSeconds: Math.round(((30 * 4319 + 358) * 60) / 31),
+    });
+  });
+
+  it("counts streams with the same times on one channel once (Lofi Girl, GMA)", () => {
+    const month = completeDayWindow(30, new Date("2026-12-05T00:00:00Z"));
+    const lofi = (video: string) => ({
+      ...span("2026-04-08T00:00:00Z", "2026-12-05T23:59:00Z"),
+      platform: "yt",
+      platformUserId: "UCSJ4gkVC6NrvII8umztf0Ow",
+      platformVideoId: video,
+    });
+    const twin = (video: string) => ({
+      ...span("2026-11-20T10:00:00Z", "2026-11-20T10:30:00Z"),
+      platform: "yt",
+      platformUserId: "UCSJ4gkVC6NrvII8umztf0Ow",
+      platformVideoId: video,
+    });
+    const result = averageSessionAirtime(
+      [lofi("a"), lofi("b"), lofi("c"), twin("d"), twin("e")],
+      month,
+    );
+    // One session a day for the three 24/7 streams, one for the twins.
+    expect(result).toEqual({
+      sessions: 31,
+      meanSeconds: Math.round(((4319 + 30) * 60) / 2),
+    });
+  });
+
+  it("uses the feed's airtime for a stream that is one session", () => {
+    // Twitch's airtime runs 2 min under end - start (hasanabi's 12 h blocks).
+    const result = averageSessionAirtime(
+      [
+        {
+          ...span("2026-11-08T10:38:00Z", "2026-11-08T22:37:00Z"),
+          platform: "twitch",
+          airtimeMinutes: 717,
+        },
+      ],
+      week,
+    );
+    expect(result).toEqual({ sessions: 1, meanSeconds: 717 * 60 });
   });
 
   it("keeps a Twitch 24/7 block of 72 h 01 m as one session", () => {
@@ -406,9 +500,10 @@ describe("averageSessionAirtime", () => {
     expect(result).toEqual({ sessions: 1, meanSeconds: 72 * 3600 + 60 });
   });
 
-  // QA 2026-12-03: BI lists Trymacs's single 109 h Twitch stream (18-22 Nov)
-  // as two sessions, the first 72 h long.
-  it("cuts a long Twitch or Kick stream into consecutive 72 h sessions", () => {
+  // BI lists Trymacs's single 109 h Twitch stream (18-22 Nov) as two
+  // sessions; the raw files cut it at 00:01 on the third midnight after its
+  // start: 10:34 -> 21 Nov 00:01 and 00:02 -> 22 Nov 23:49.
+  it("cuts a Twitch or Kick stream where the export closed it", () => {
     const month = completeDayWindow(30, new Date("2026-12-02T00:00:00Z"));
     for (const platform of ["twitch", "kick"]) {
       const result = averageSessionAirtime(
@@ -420,15 +515,33 @@ describe("averageSessionAirtime", () => {
         ],
         month,
       );
-      // 72 h + 37 h 15 m.
       expect(result).toEqual({
         sessions: 2,
-        meanSeconds: Math.round(((109 * 60 + 15) * 60) / 2),
+        meanSeconds: Math.round(((3687 + 2867) * 60) / 2),
       });
     }
   });
 
-  it("still cuts a long YouTube stream into one session per day", () => {
+  it("cuts a Twitch stream under 73 h that crosses the export's end (Kai Cenat)", () => {
+    // 18 Nov 13:02 -> 21 Nov 08:57, 68 h: two of BI's 32 sessions.
+    const month = completeDayWindow(30, new Date("2026-12-05T00:00:00Z"));
+    const result = averageSessionAirtime(
+      [
+        {
+          ...span("2026-11-18T13:02:00Z", "2026-11-21T08:57:00Z"),
+          platform: "twitch",
+          airtimeMinutes: 4073,
+        },
+      ],
+      month,
+    );
+    expect(result).toEqual({
+      sessions: 2,
+      meanSeconds: Math.round(((3539 + 535) * 60) / 2),
+    });
+  });
+
+  it("still cuts a long YouTube stream into one session per export", () => {
     const result = averageSessionAirtime(
       [
         {
@@ -438,7 +551,7 @@ describe("averageSessionAirtime", () => {
       ],
       week,
     );
-    expect(result?.sessions).toBe(5);
+    expect(result?.sessions).toBe(3);
   });
 
   it("keeps a Twitch stream up to 73 h as one session", () => {

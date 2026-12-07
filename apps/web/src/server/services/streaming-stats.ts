@@ -240,29 +240,50 @@ export type SessionSpan = {
   streamEndsAt: Date;
   /**
    * Stream Hatchet platform code ("twitch", "kick", "yt"). Decides how a
-   * stream over 73 h is cut into BI's sessions (see biSessions); a span
-   * without one is cut the YouTube way.
+   * long stream is cut into BI's sessions (see biSessions) and whether its
+   * sightings count once in the average (averageSessionAirtime); a span
+   * without one is treated the YouTube way.
    */
   platform?: string;
+  /**
+   * The channel. BI counts sessions and averages them per channel; spans
+   * without one are taken as one channel per platform.
+   */
+  platformUserId?: string | null;
+  /** Video id: on YouTube, what makes the daily sightings one stream. */
+  platformVideoId?: string | null;
+  /**
+   * The feed's own airtime for the stored stream. Used when the stream is
+   * one session: Twitch's runs 2 min under end - start (hasanabi's 12 h
+   * blocks: 714 of 716), and BI averages it.
+   */
+  airtimeMinutes?: number | null;
 };
 
 export type SessionAverage = {
-  /** Recorded streams that touch the window. */
+  /** BI's "Total Sessions": the sessions that touch the window. */
   sessions: number;
-  /** Mean full length of those streams, start to end, in seconds. */
+  /** BI's "Average Session Airtime", in seconds. */
   meanSeconds: number;
 };
 
 /** Stream Hatchet reports a stream that is still live over its last 3 days. */
 const BI_SESSION_WINDOW_DAYS = 3;
 /**
- * Above this a stored stream is several of BI's sessions. Over 72 h on
- * purpose: a Twitch 24/7 channel arrives as 72 h 01 m blocks, which BI
- * lists one to one.
+ * Above this a stored YouTube stream is several of BI's sessions. Over 72 h
+ * on purpose: one export's sighting is at most 72 h (4,319 min).
  */
 const BI_LONG_SESSION_MS = BI_SESSION_WINDOW_DAYS * DAY_MS + 60 * 60 * 1000;
-/** Length of each of BI's sessions when a Twitch or Kick stream runs long. */
-const BI_TWITCH_BLOCK_MS = BI_SESSION_WINDOW_DAYS * DAY_MS;
+/**
+ * A Twitch or Kick export closes a stream at 00:01, three days after the
+ * UTC midnight it began on, and the next export carries on from 00:02.
+ */
+const BI_TWITCH_CUT_SLACK_MS = 60 * 1000;
+
+/** UTC midnight at or before `ms`. */
+function utcDayStart(ms: number): number {
+  return Math.floor(ms / DAY_MS) * DAY_MS;
+}
 
 /**
  * One stored stream as the sessions Stream Hatchet BI lists for it, as
@@ -276,30 +297,49 @@ const BI_TWITCH_BLOCK_MS = BI_SESSION_WINDOW_DAYS * DAY_MS;
  * (rollups/facts.ts), which is right for airtime and wrong for this tile:
  * his merged stream of 5,010 h made the average 70 h against BI's 27 h 50 m.
  * So a stream longer than the window is taken apart again, one session per
- * UTC day it was live on, from two days before that day to its end.
+ * export, from two days before the export's day to its end. The first
+ * export is the third day of the stream, already a full 72 h: the 9 YouTube
+ * streams over 72 h that began after 1 Nov 2026 all start at 00:00 and
+ * first appear in the file two days later (HotSpanish Vlogs from 10 Nov,
+ * first file 12 Nov: BI 24 sessions in 6 Nov - 5 Dec, one per day of its
+ * first two would have made 26).
  *
- * Twitch and Kick are different: BI cuts a long stream into consecutive,
- * non-overlapping 72 h sessions from its start (QA 2026-12-03: Trymacs's
- * single 109 h Twitch stream of 18-22 Nov is two of BI's sessions, 23 in
- * 30 days / 10h49m; the YouTube cut gave 26 / 15h15m). Checked on the 66
- * creators of the 2026-12-03 QA: 186 of 189 Avg Airtime cells within 5 % of
- * BI (179 before), only the 9 cells with a Twitch marathon changed.
+ * Twitch and Kick don't slide: an export closes a stream at 00:01 on the
+ * third UTC midnight after the day it began, and the next one carries on
+ * from 00:02 under the same video id, which the import merges back. The
+ * raw files of 1 Nov - 5 Dec 2026 show it on every marathon: Kai Cenat's
+ * 18 Nov 13:02 stream is 13:02 -> 21 Nov 00:01 (3,537 min) and 00:02 ->
+ * 08:57 (533 min), two of BI's 32 sessions although only 68 h long; Trymacs's
+ * 109 h stream of 18-22 Nov is 10:34 -> 21 Nov 00:01 and 00:02 -> 22 Nov
+ * 23:49. The earlier rule (72 h blocks from the start, only past 73 h) kept
+ * Kai Cenat's stream whole, 31 sessions.
  */
 export function biSessions(span: SessionSpan): [number, number][] {
   const begin = span.streamBeginsAt.getTime();
   const end = span.streamEndsAt.getTime();
+  if (span.platform === "twitch" || span.platform === "kick") {
+    const sessions: [number, number][] = [];
+    let start = begin;
+    for (;;) {
+      const cut =
+        utcDayStart(start) +
+        BI_SESSION_WINDOW_DAYS * DAY_MS +
+        BI_TWITCH_CUT_SLACK_MS;
+      // A 24/7 block of 00:00 -> 00:01 three days later is one session.
+      if (end <= cut + BI_TWITCH_CUT_SLACK_MS) {
+        sessions.push([start, end]);
+        return sessions;
+      }
+      sessions.push([start, cut]);
+      start = cut + BI_TWITCH_CUT_SLACK_MS;
+    }
+  }
   if (end - begin <= BI_LONG_SESSION_MS) return [[begin, end]];
   const sessions: [number, number][] = [];
-  if (span.platform === "twitch" || span.platform === "kick") {
-    for (let start = begin; start < end; start += BI_TWITCH_BLOCK_MS) {
-      sessions.push([start, Math.min(end, start + BI_TWITCH_BLOCK_MS)]);
-    }
-    return sessions;
-  }
   // The stream's last instant belongs to the day it ended on.
   const lastDayStart = Math.floor((end - 1) / DAY_MS) * DAY_MS;
   for (
-    let dayStart = Math.floor(begin / DAY_MS) * DAY_MS;
+    let dayStart = utcDayStart(begin) + (BI_SESSION_WINDOW_DAYS - 1) * DAY_MS;
     dayStart <= lastDayStart;
     dayStart += DAY_MS
   ) {
@@ -311,20 +351,40 @@ export function biSessions(span: SessionSpan): [number, number][] {
   return sessions;
 }
 
+function isYouTubeCode(platform: string | undefined): boolean {
+  return platform !== "twitch" && platform !== "kick";
+}
+
 /**
- * Average session airtime the way Stream Hatchet BI computes it (verified on
- * six QA cells 2026-11-13, within 5 minutes each): the mean full duration of
- * every recorded stream that overlaps the window, not the window's airtime
- * divided by per-day blocks. A stream crossing UTC midnight used to count
- * twice (Rubius 7D: 8 blocks vs BI's 5 sessions, 4:06 vs 6:42), and a stream
- * that crosses the window's edge counts in full, as BI does.
+ * Stream Hatchet BI's "Total Sessions" and "Average Session Airtime" for a
+ * window, from the stored streams. Worked out against BI's Viewership tab
+ * for 100 creators on 6 Nov - 5 Dec 2026 (UTC), with Stream Hatchet's raw
+ * daily files for the same days: sessions 100 of 100 exact, average 81 of
+ * 100 within 5 % (75 with the rule before).
  *
- * Streams are not merged: a simulcast is two recorded streams of about the
- * same length, so the mean is unchanged, while merging would fold every
- * stream into one month-long block for a creator with a 24/7 channel.
+ * Sessions, per channel: every session biSessions makes of a stream (one
+ * per export it appeared in) that touches the window, whole even where it
+ * crosses the window's edge, and sessions with the same begin and end
+ * counted once. Many YouTube channels run streams side by side with the
+ * same times: Lofi Girl's 23 24/7 streams are one session a day in BI (42
+ * in 30 days with its 10 Twitch blocks and 2 other streams, we had 702),
+ * Al Jazeera Arabic's 3 are 30 (we had 90), GMA's short twins 450 (467).
  *
- * A stream longer than BI's 3-day window counts as BI lists it: see
- * biSessions. Returns null when no stream touches the window.
+ * Average, per channel, over its streams rather than its sessions: a
+ * YouTube stream counts once, at its newest sighting in the window, however
+ * many daily sessions it makes; streams with the same times once; a Twitch
+ * or Kick session is a stream of its own (their pieces do not overlap). The
+ * creator's figure is the channels' averages weighted by their sessions.
+ * On a channel that is only a 24/7 stream nothing changes (A24, Al Arabiya:
+ * 30 x 71h59m), but where it runs beside other streams BI's average is far
+ * below the mean of the sessions: C5N = (4,319 + 226 + 373) / 3 = 27h19m
+ * (BI 27h19m, the session mean was 67h48m); Telewizja Republika
+ * (4,319 + 13 streams) / 14 = 19h58m (BI 19h58m); Bluey 8h10m (BI 8h10m);
+ * Lofi Girl 10 Twitch blocks of 4,319 plus YouTube's 32 sessions at 1,743
+ * = 39h16m (BI 39h16m). TheBurntPeanut's 24/7 YouTube channel is a channel
+ * of its own, so its 30 sightings keep their 72 h (BI 116 / 31h03m).
+ *
+ * Returns null when no session touches the window: BI shows no average.
  */
 export function averageSessionAirtime(
   spans: SessionSpan[],
@@ -332,19 +392,50 @@ export function averageSessionAirtime(
 ): SessionAverage | null {
   const startMs = window.start.getTime();
   const endMs = window.end.getTime();
-  const durationsMs: number[] = [];
+  type Channel = {
+    /** begin|end -> nothing; BI's sessions. */
+    sessions: Set<string>;
+    /** begin|end -> airtime ms; the streams the average runs over. */
+    streams: Map<string, number>;
+  };
+  const channels = new Map<string, Channel>();
   for (const span of spans) {
-    for (const [begin, end] of biSessions(span)) {
-      if (end > begin && end > startMs && begin < endMs) {
-        durationsMs.push(end - begin);
-      }
+    const all = biSessions(span);
+    const parts = all.filter(
+      ([begin, end]) => end > begin && end > startMs && begin < endMs,
+    );
+    if (parts.length === 0) continue;
+    const key = `${span.platform ?? ""}|${span.platformUserId ?? ""}`;
+    let channel = channels.get(key);
+    if (!channel) {
+      channel = { sessions: new Set(), streams: new Map() };
+      channels.set(key, channel);
+    }
+    const whole = all.length === 1;
+    const airtimeMs = ([begin, end]: [number, number]) =>
+      whole && span.airtimeMinutes != null && span.airtimeMinutes > 0
+        ? span.airtimeMinutes * MINUTE_MS
+        : end - begin;
+    for (const part of parts) channel.sessions.add(`${part[0]}|${part[1]}`);
+    const counted = isYouTubeCode(span.platform)
+      ? [parts[parts.length - 1]!]
+      : parts;
+    for (const part of counted) {
+      channel.streams.set(`${part[0]}|${part[1]}`, airtimeMs(part));
     }
   }
-  if (durationsMs.length === 0) return null;
-  const totalMs = durationsMs.reduce((sum, d) => sum + d, 0);
+  let sessions = 0;
+  let weightedMs = 0;
+  for (const channel of channels.values()) {
+    const durations = [...channel.streams.values()];
+    const meanMs = durations.reduce((sum, d) => sum + d, 0) / durations.length;
+    sessions += channel.sessions.size;
+    weightedMs += channel.sessions.size * meanMs;
+  }
+  if (sessions === 0) return null;
   return {
-    sessions: durationsMs.length,
-    meanSeconds: Math.round(totalMs / durationsMs.length / 1000),
+    sessions,
+    meanSeconds: Math.round(weightedMs / sessions / 1000),
   };
 }
 

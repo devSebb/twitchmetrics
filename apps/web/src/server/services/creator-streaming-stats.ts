@@ -108,6 +108,9 @@ const SESSION_LOOKBACK_DAYS = 60;
  * Every Stream Hatchet session that overlaps the window, per creator, for
  * Avg Airtime (averageSessionAirtime): BI averages whole streams, so a
  * stream that began before the window or crosses midnight is one session.
+ * The channel and video id are there because BI counts and averages per
+ * channel and counts a YouTube stream once; the feed's airtime because
+ * Twitch's runs 2 min under end - start.
  */
 export async function loadSessionSpans(
   db: PrismaClient,
@@ -132,6 +135,9 @@ export async function loadSessionSpans(
     select: {
       creatorProfileId: true,
       platform: true,
+      platformUserId: true,
+      platformVideoId: true,
+      airtimeMinutes: true,
       streamBeginsAt: true,
       streamEndsAt: true,
     },
@@ -438,12 +444,17 @@ export async function getStreamingStatsBatch(
         : null;
   }
 
-  // Avg Airtime like BI: whole sessions that touch the window. The block-based
-  // figures above stay as the fallback for creators SH has no sessions for.
-  for (const [creatorId, spans] of sessionSpans) {
+  // Avg Airtime as BI's Average Session Airtime, as on the profile tile
+  // (trpc snapshot.getStreamingStats): with no Stream Hatchet session in the
+  // window BI shows none, so the block-based figures above give way to "—".
+  for (const creatorId of creatorProfileIds) {
     const stats = result.get(creatorId);
-    const average = averageSessionAirtime(spans, window);
-    if (stats && average) stats.avgAirTimeSeconds = average.meanSeconds;
+    if (!stats) continue;
+    const average = averageSessionAirtime(
+      sessionSpans.get(creatorId) ?? [],
+      window,
+    );
+    stats.avgAirTimeSeconds = average?.meanSeconds ?? null;
   }
 
   // Stream Hatchet's own totals win, as on the profile tiles (trpc

@@ -373,9 +373,9 @@ export const snapshotRouter = router({
 
       // Each stored stream as the sessions BI's Sessions tab lists for it
       // (biSessions, the same cut the Avg Airtime tile uses): a stream over
-      // 73 h is a 72 h session per day on YouTube (each export's sighting)
-      // and consecutive 72 h blocks on Twitch and Kick. A YouTube sighting
-      // shows that export's own average and peak (sightingsByDay); without
+      // 73 h is a 72 h session per day on YouTube (each export's sighting),
+      // and Twitch and Kick are cut where each export closed the stream. A
+      // YouTube sighting shows that export's own average and peak (sightingsByDay); without
       // one, the stream's average, and its peak only on the session that
       // holds the peak moment.
       //
@@ -815,20 +815,19 @@ export const snapshotRouter = router({
           streamCount > 0 ? Math.round(airTimeSeconds / streamCount) : null;
       }
 
-      // Avg Airtime like Stream Hatchet BI: the mean full length of every
-      // session that touches the window (QA 2026-11: a midnight-crossing
-      // stream counted as two blocks, Rubius 4:06 vs BI 6:42). The
-      // block-based figure above stays for creators SH has no sessions for.
+      // Avg Airtime and the session count as Stream Hatchet BI's "Average
+      // Session Airtime" and "Total Sessions" (averageSessionAirtime). With
+      // no Stream Hatchet session in the window BI shows no average, so
+      // neither do we: the figure above from Twitch VODs or rollup blocks
+      // was a number BI never shows (QA 2026-12-06).
       const sessionAverage = averageSessionAirtime(
         (
           await loadSessionSpans(ctx.prisma, [input.creatorProfileId], window)
         ).get(input.creatorProfileId) ?? [],
         window,
       );
-      if (sessionAverage) {
-        avgAirTimeSeconds = sessionAverage.meanSeconds;
-        streamCount = sessionAverage.sessions;
-      }
+      avgAirTimeSeconds = sessionAverage?.meanSeconds ?? null;
+      streamCount = sessionAverage?.sessions ?? 0;
 
       // SH watch-time-weighted average wins over the mean of per-poll
       // samples; the two sources are never mixed into one mean.
