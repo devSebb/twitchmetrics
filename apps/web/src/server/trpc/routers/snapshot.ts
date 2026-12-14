@@ -35,6 +35,7 @@ import {
   streamHatchetIdentityWhere,
   streamHatchetRollupIdentityWhere,
 } from "@/server/services/streamhatchet-identity";
+import { getEligibleStreamHatchetAccounts } from "@/server/services/creator-channel-eligibility";
 import { getViewerHistory } from "@/server/services/viewer-history";
 import {
   getFollowerGrowth,
@@ -327,17 +328,27 @@ export const snapshotRouter = router({
         };
       });
 
-      const streamHatchetAccounts = await getStreamHatchetAccounts(
-        ctx.prisma,
-        input.creatorProfileId,
-      );
+      // The creator's channels, without a merged copy's channel that is
+      // another Stream Hatchet contact's, or live and not under the
+      // creator's (creator-channel-eligibility.ts). Nothing is excluded
+      // without a single fresh contact.
+      const { accounts: streamHatchetAccounts, excluded: excludedAccounts } =
+        await getEligibleStreamHatchetAccounts(
+          ctx.prisma,
+          input.creatorProfileId,
+        );
       const streamHatchetWhere = streamHatchetIdentityWhere(
         streamHatchetAccounts,
       );
+      const excludedWhere = streamHatchetIdentityWhere(excludedAccounts);
 
       const streamHatchetSessions = await ctx.prisma.streamSessionFact.findMany(
         {
           where: {
+            // An excluded channel's streams are filed under the creator since
+            // the merge and would come back by the profile id below. Left out
+            // here, not after the read: they would fill the 200 rows.
+            ...(excludedWhere.length > 0 ? { NOT: { OR: excludedWhere } } : {}),
             OR: [
               ...streamHatchetWhere,
               // Streams the import matched by name: for some Kick channels

@@ -2,12 +2,15 @@ import { Prisma, type PrismaClient } from "@twitchmetrics/database";
 import {
   applyGameFile,
   SLOT_MS,
+  type DayPeaks,
+  type DayTotals,
   type GameFileSlot,
   type GameFileSlots,
   dailyAverageKey,
   fillOutageDays,
-  getGameSeries,
   outageDays,
+  readGameGrid,
+  trimGameSeries,
   type GameSeries,
   type SeriesPlatform,
 } from "@/server/services/game-viewer-series";
@@ -75,6 +78,59 @@ const GAME_FILE_PLATFORMS: Record<string, SeriesPlatform> = {
 };
 const SLOT_MINUTES = SLOT_MS / 60_000;
 
+/** One spelling of the game on one platform and UTC day (ShGameDaily). */
+type DailyRow = {
+  platform: string;
+  date: Date;
+  watched: number;
+  live: number;
+  peak: number | null;
+  at: Date | null;
+};
+
+/**
+ * The daily game file's rows per platform and UTC day (keyed by the day's
+ * start in ms). Stream Hatchet's platform codes become ours; a platform
+ * without a game file is left out, and so is a day `skip` says yes to (by
+ * Stream Hatchet's code and the day's start in ms).
+ *
+ * `days`: the spellings' watch time added up, and their live minutes, a
+ * day's 1,440 at most. `dayPeaks`: the spellings' peaks, not added up (they
+ * peak at different minutes) and not reduced to the highest either: every
+ * peak with its time stays, because the highest spelling can have peaked
+ * outside a window a lower one peaked in (applyGameFile places each by its
+ * time). Of the peaks without a time the highest stays. A day with no peak
+ * has no entry.
+ */
+export function groupDailyRows(
+  rows: DailyRow[],
+  skip?: (platform: string, dayStart: number) => boolean,
+): {
+  days: Partial<Record<SeriesPlatform, Map<number, DayTotals>>>;
+  dayPeaks: Partial<Record<SeriesPlatform, Map<number, DayPeaks>>>;
+} {
+  const days: Partial<Record<SeriesPlatform, Map<number, DayTotals>>> = {};
+  const dayPeaks: Partial<Record<SeriesPlatform, Map<number, DayPeaks>>> = {};
+  for (const row of rows) {
+    const series = GAME_FILE_PLATFORMS[row.platform];
+    const dayStart = row.date.getTime();
+    if (!series || skip?.(row.platform, dayStart)) continue;
+    const dayTotals = (days[series] ??= new Map());
+    const totals = dayTotals.get(dayStart) ?? { watched: 0, live: 0 };
+    dayTotals.set(dayStart, {
+      watched: totals.watched + row.watched,
+      live: Math.min(totals.live + row.live, MINUTES_PER_DAY),
+    });
+    if (row.peak === null) continue;
+    const platformPeaks = (dayPeaks[series] ??= new Map());
+    const peaks = platformPeaks.get(dayStart) ?? { timed: [], untimed: null };
+    if (row.at) peaks.timed.push({ peak: row.peak, at: row.at.getTime() });
+    else peaks.untimed = Math.max(peaks.untimed ?? 0, row.peak);
+    platformPeaks.set(dayStart, peaks);
+  }
+  return { days, dayPeaks };
+}
+
 /**
  * The per-minute file's days inside the window, folded to 30-minute slots in
  * the database (a 30-day window is ~170,000 minute values per platform).
@@ -89,6 +145,7 @@ async function loadGameFileSlots(
     platforms: {},
     peakTotals: new Map(),
     liveTotals: new Map(),
+    dayPeaks: {},
   };
   const from = new Date(input.since.toISOString().slice(0, 10));
   const names = await streamHatchetNamesForGame(prisma, input.gameId, from);
@@ -138,7 +195,9 @@ async function loadGameFileSlots(
   `);
   // The daily game file has every game; the per-minute series only the days
   // a game averaged 10 viewers. A quiet day's watch time and live minutes
-  // come from here, so the averages can leave its idle time out as well.
+  // come from here, so the averages can leave its idle time out as well,
+  // and so do its peaks. One row per spelling: they are grouped here
+  // (groupDailyRows), because a spelling's peak counts by its own time.
   const dayList: Date[] = [];
   for (
     let day = from.getTime();
@@ -147,18 +206,16 @@ async function loadGameFileSlots(
   ) {
     dayList.push(new Date(day));
   }
-  const dailyRows = await prisma.$queryRaw<
-    { platform: string; date: Date; watched: number; live: number }[]
-  >(Prisma.sql`
-    SELECT platform, date, sum("minutesWatched")::float8 AS watched,
-           LEAST(sum("minutesLive"), 1440)::int AS live
+  const dailyRows = await prisma.$queryRaw<DailyRow[]>(Prisma.sql`
+    SELECT platform, date, "minutesWatched"::float8 AS watched,
+           "minutesLive" AS live, "peakViewers" AS peak,
+           "peakViewersAt" AS "at"
     FROM "ShGameDaily"
     WHERE date = ANY(${dayList}::date[])
       AND (
         (platform IN ('twitch', 'kick') AND "gameName" = ANY(${names.all}::text[]))
         OR (platform = 'yt' AND "gameName" = ANY(${names.youtube}::text[]))
       )
-    GROUP BY 1, 2
   `);
   if (rows.length === 0 && dailyRows.length === 0) return empty;
 
@@ -208,21 +265,12 @@ async function loadGameFileSlots(
       liveTotals.set(start, row.live);
     }
   }
-  const days: Partial<
-    Record<SeriesPlatform, Map<number, { watched: number; live: number }>>
-  > = {};
-  for (const row of dailyRows) {
-    const series = GAME_FILE_PLATFORMS[row.platform];
-    // A day with a minute series is already in the slots.
-    if (!series || filled.has(`${row.platform} ${row.date.getTime()}`)) {
-      continue;
-    }
-    (days[series] ??= new Map()).set(row.date.getTime(), {
-      watched: row.watched,
-      live: row.live,
-    });
-  }
-  return { platforms, peakTotals, liveTotals, days };
+  // A day with a minute series is already in the slots, its totals and its
+  // peaks: the daily file's must not change them.
+  const { days, dayPeaks } = groupDailyRows(dailyRows, (platform, dayStart) =>
+    filled.has(`${platform} ${dayStart}`),
+  );
+  return { platforms, peakTotals, liveTotals, days, dayPeaks };
 }
 
 const nextDay = (day: string) =>
@@ -235,16 +283,22 @@ const nextDay = (day: string) =>
  * it covers (applyGameFile), our readings for the rest, and the days those
  * mostly failed filled from Stream Hatchet's daily data (fillOutageDays).
  * The daily data is read only when the window holds such a day.
+ *
+ * The file goes on the whole window's grid and the trim comes after it, so
+ * a day or a slot only the file knows is kept (a game with no readings of
+ * ours still has its file days). The outage days are looked for after the
+ * trim: empty slots before the first value or after the last one are no
+ * outage.
  */
 export async function loadGameSeries(
   prisma: PrismaClient,
   input: { gameId: string; since: Date; until: Date },
 ): Promise<GameSeries> {
-  const [readings, file] = await Promise.all([
-    getGameSeries(prisma, input),
+  const [grid, file] = await Promise.all([
+    readGameGrid(prisma, input),
     loadGameFileSlots(prisma, input),
   ]);
-  const series = applyGameFile(readings, file);
+  const series = trimGameSeries(applyGameFile(grid, file));
   const outage = outageDays(series);
   if (outage.length === 0) return series;
   // The day after too: the jobs came back a few slots into it.

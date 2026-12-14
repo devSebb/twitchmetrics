@@ -10,7 +10,7 @@ import { PRIMARY_NAV_LINKS } from "./header-navigation";
  * preserving public SSR/ISR and avoiding request-scoped reads in this layout. */
 export function Header() {
   return (
-    <header className="noticed sticky top-0 z-50 border-b border-n-line">
+    <header className="noticed sticky top-0 z-50 border-b border-n-line has-[#mobile-navigation-drawer]:z-[80]">
       <Container className="flex min-h-[88px] items-center gap-4 py-4">
         <Link
           href="/"

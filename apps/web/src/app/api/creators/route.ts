@@ -65,7 +65,7 @@ export async function GET(request: Request) {
       sort: parseSort(searchParams.get("sort")),
       platform: parsePlatform(searchParams.get("platform")),
       game,
-      query: searchParams.get("q")?.trim() || null,
+      query: searchParams.get("q")?.trim().slice(0, 100) || null,
       view: searchParams.get("view") === "list" ? "list" : "grid",
     });
 

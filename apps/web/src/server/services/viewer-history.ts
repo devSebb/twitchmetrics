@@ -1,8 +1,8 @@
 import type { Platform, PrismaClient } from "@twitchmetrics/database";
 import { isRecentObservation } from "@/lib/metric-freshness";
 import { rollupWindowStart } from "@/server/services/streaming-stats";
+import { getEligibleStreamHatchetAccounts } from "@/server/services/creator-channel-eligibility";
 import {
-  getStreamHatchetAccounts,
   internalPlatformForStreamHatchet,
   streamHatchetRollupIdentityWhere,
 } from "@/server/services/streamhatchet-identity";
@@ -104,7 +104,15 @@ async function getStreamHatchetDailyPoints(
   creatorProfileId: string,
   since: Date,
 ): Promise<Map<Platform, ViewerHistoryPoint[]>> {
-  const accounts = await getStreamHatchetAccounts(prisma, creatorProfileId);
+  // Without a merged copy's channel that is another Stream Hatchet
+  // contact's, or live and not under the creator's
+  // (creator-channel-eligibility.ts): IShowSpeed's chart had Kassan247's
+  // "Always On" at 1 viewer on 2026-12-12. Every channel, as before,
+  // without a single fresh contact.
+  const { accounts } = await getEligibleStreamHatchetAccounts(
+    prisma,
+    creatorProfileId,
+  );
   const identity = streamHatchetRollupIdentityWhere(accounts);
   if (identity.length === 0) return new Map();
 

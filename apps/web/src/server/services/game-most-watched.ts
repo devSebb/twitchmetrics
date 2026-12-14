@@ -1,23 +1,18 @@
-import { Prisma, type PrismaClient } from "@twitchmetrics/database";
+import type { PrismaClient } from "@twitchmetrics/database";
 import type { Platform } from "@twitchmetrics/database";
-import { internalPlatformForStreamHatchet } from "@/server/services/streamhatchet-identity";
-import { streamHatchetNamesForGame } from "@/server/services/streamhatchet/game-names";
+import { createLogger } from "@/lib/logger";
 import {
-  completeDayWindow,
-  type StatsWindow,
-} from "@/server/services/streaming-stats";
+  GAME_CHANNEL_DAYS,
+  hoursWatched,
+  loadGameChannelDays,
+  unseenCouldRank,
+  type ChannelDay,
+} from "@/server/services/game-channel-day";
 
-export const MOST_WATCHED_DAYS = 7;
+const log = createLogger("game-most-watched");
+
+export const MOST_WATCHED_DAYS = GAME_CHANNEL_DAYS;
 const MOST_WATCHED_LIMIT = 6;
-const SH_PLATFORMS = ["twitch", "kick", "yt"];
-/**
- * Rows read per platform, day and name. The index on ShChannelGameDaily
- * is sorted by minutes watched within each (platform, date, gameName), so the
- * top rows of each day cost a short index read; summing every row instead
- * took 5.5 s for Just Chatting. A channel in the week's top six is far inside
- * its day's top 200 (measured 2026-11-04: GTA V's top six is identical).
- */
-const ROWS_PER_DAY = 200;
 
 export type MostWatchedChannel = {
   platform: Platform;
@@ -36,14 +31,7 @@ export type GameMostWatched = {
   lastDay: string;
 };
 
-type RankedRow = {
-  platform: string;
-  platformUserId: string;
-  minutesWatched: bigint;
-  airtimeMinutes: bigint;
-  creatorProfileId: string | null;
-  name: string;
-};
+type RankedChannel = Omit<ChannelDay, "date" | "peakViewers">;
 
 /**
  * Channels with the most hours watched on a game over the last 7 complete
@@ -52,30 +40,27 @@ type RankedRow = {
  *
  * Read from Stream Hatchet's channel and game file (ShChannelGameDaily,
  * workers/streamhatchet-profile-game.ts): each channel's own minutes and
- * hours watched on the game per day, as BI has them.
+ * hours watched on the game per day, as BI has them. The rows are the ones
+ * Recent Streams lists day by day (game-channel-day.ts).
  */
 export async function getGameMostWatched(
   prisma: PrismaClient,
   game: { id: string; name: string },
   lastCompleteDay: Date,
 ): Promise<GameMostWatched> {
-  const window = completeDayWindow(MOST_WATCHED_DAYS, lastCompleteDay);
-  const days = {
-    firstDay: window.start.toISOString().slice(0, 10),
-    lastDay: window.lastDay.toISOString().slice(0, 10),
-  };
-
-  const names = await streamHatchetNamesForGame(prisma, game.id, window.start);
-  const reads = SH_PLATFORMS.flatMap((platform) =>
-    (platform === "yt" ? names.youtube : names.all).map((name) => ({
-      platform,
-      name,
-    })),
+  const { channelDays, unseen, firstDay, lastDay } = await loadGameChannelDays(
+    prisma,
+    game.id,
+    lastCompleteDay,
   );
-  if (reads.length === 0) return { channels: [], ...days };
-
-  const rows = await prisma.$queryRaw<RankedRow[]>(rankQuery(reads, window));
-  const ranked = mergeYouTubeFeeds(rows).slice(0, MOST_WATCHED_LIMIT);
+  const all = rankMostWatched(channelDays);
+  if (unseenCouldRank(unseen, all, MOST_WATCHED_LIMIT)) {
+    log.warn(
+      { gameId: game.id, firstDay, lastDay },
+      "Most watched channels: a channel outside the rows read could rank",
+    );
+  }
+  const ranked = all.slice(0, MOST_WATCHED_LIMIT);
 
   const links = await loadChannelLinks(
     prisma,
@@ -83,7 +68,8 @@ export async function getGameMostWatched(
   );
 
   return {
-    ...days,
+    firstDay,
+    lastDay,
     channels: ranked.map((row) => {
       const link = row.creatorProfileId
         ? links.get(row.creatorProfileId)
@@ -94,8 +80,8 @@ export async function getGameMostWatched(
         name: row.name,
         slug: link?.slug ?? null,
         avatarUrl: link?.avatarUrl ?? null,
-        hoursWatched: Math.round(Number(row.minutesWatched) / 60),
-        airtimeMinutes: Number(row.airtimeMinutes),
+        hoursWatched: hoursWatched(row.minutesWatched),
+        airtimeMinutes: row.airtimeMinutes,
       };
     }),
   };
@@ -138,66 +124,34 @@ export async function loadChannelLinks(
   );
 }
 
-/** One index read per (platform, name) and day. */
-function rankQuery(
-  reads: { platform: string; name: string }[],
-  window: StatsWindow,
-): Prisma.Sql {
-  return Prisma.sql`
-    SELECT
-      t.platform,
-      t."platformUserId",
-      sum(t."minutesWatched")::bigint AS "minutesWatched",
-      sum(t."airtimeMinutes")::bigint AS "airtimeMinutes",
-      (array_agg(t."creatorProfileId" ORDER BY t.date DESC)
-        FILTER (WHERE t."creatorProfileId" IS NOT NULL))[1] AS "creatorProfileId",
-      (array_agg(coalesce(t."displayName", t."platformUserId")
-        ORDER BY t.date DESC))[1] AS name
-    FROM unnest(
-      ${reads.map((read) => read.platform)}::text[],
-      ${reads.map((read) => read.name)}::text[]
-    ) AS r(platform, name)
-    CROSS JOIN generate_series(
-      ${window.start}::date,
-      ${window.lastDay}::date,
-      interval '1 day'
-    ) AS d(day)
-    CROSS JOIN LATERAL (
-      SELECT platform, date, "platformUserId", "displayName",
-        "creatorProfileId", "minutesWatched", "airtimeMinutes"
-      FROM "ShChannelGameDaily"
-      WHERE platform = r.platform
-        AND date = d.day::date
-        AND "gameName" = r.name
-      ORDER BY "minutesWatched" DESC
-      LIMIT ${ROWS_PER_DAY}
-    ) AS t
-    GROUP BY t.platform, t."platformUserId"
-    ORDER BY "minutesWatched" DESC
-    LIMIT ${MOST_WATCHED_LIMIT * 2}`;
-}
-
-type MergedRow = Omit<RankedRow, "platform"> & { platform: Platform };
-
 /**
- * Rows under Stream Hatchet's platform codes become ours, a channel that
- * comes under two codes adds up (the session files had YouTube as yt and
- * ytg), and the result is ranked again.
+ * Each channel's days added up, most watched first. The days are already
+ * one per channel (a channel under yt and ytg, or under two spellings, is
+ * one), so a channel's total is the sum of what Recent Streams shows for
+ * it. A channel goes by its newest day's name.
  */
-export function mergeYouTubeFeeds(rows: RankedRow[]): MergedRow[] {
-  const byChannel = new Map<string, MergedRow>();
-  for (const row of rows) {
-    const platform = internalPlatformForStreamHatchet(row.platform);
-    if (!platform) continue;
-    const key = `${platform}:${row.platformUserId}`;
+export function rankMostWatched(channelDays: ChannelDay[]): RankedChannel[] {
+  const byChannel = new Map<string, RankedChannel>();
+  const newestFirst = [...channelDays].sort(
+    (a, b) => b.date.getTime() - a.date.getTime(),
+  );
+  for (const day of newestFirst) {
+    const key = `${day.platform}:${day.platformUserId}`;
     const existing = byChannel.get(key);
     if (!existing) {
-      byChannel.set(key, { ...row, platform });
+      byChannel.set(key, {
+        platform: day.platform,
+        platformUserId: day.platformUserId,
+        name: day.name,
+        creatorProfileId: day.creatorProfileId,
+        minutesWatched: day.minutesWatched,
+        airtimeMinutes: day.airtimeMinutes,
+      });
       continue;
     }
-    existing.minutesWatched += row.minutesWatched;
-    existing.airtimeMinutes += row.airtimeMinutes;
-    existing.creatorProfileId ??= row.creatorProfileId;
+    existing.minutesWatched += day.minutesWatched;
+    existing.airtimeMinutes += day.airtimeMinutes;
+    existing.creatorProfileId ??= day.creatorProfileId;
   }
   return [...byChannel.values()].sort((a, b) =>
     a.minutesWatched === b.minutesWatched

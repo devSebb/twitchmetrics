@@ -15,7 +15,7 @@ import {
   type SearchType,
 } from "@/lib/search";
 import { LOOKUP_CREATOR_SQL } from "@/server/services/creator-visibility";
-import { creatorSearchSql } from "@/server/services/creator-search";
+import { creatorSearchSql, escapeLike } from "@/server/services/creator-search";
 import { CACHE_TTL } from "@/server/services/cache";
 import { cacheGetOrRefresh } from "@/server/services/cache-swr";
 
@@ -66,7 +66,7 @@ type UntrackedCreator = {
 function searchMatches(query: string, type: SearchType, page: number) {
   const keepsStaleCopy = page === 1 && query.length <= 40;
   return cacheGetOrRefresh(
-    `search:page:v1:${type}:${page}:${query.toLowerCase()}`,
+    `search:page:v3:${type}:${page}:${query.toLowerCase()}`,
     {
       freshSeconds: CACHE_TTL.SEARCH_RESULTS,
       keepSeconds: keepsStaleCopy
@@ -100,7 +100,7 @@ async function queryMatches(query: string, type: SearchType, page: number) {
               FROM "CreatorProfile" cp
               WHERE ${LOOKUP_CREATOR_SQL}
                 AND ${creatorSearch.matches}
-              ORDER BY relevance DESC, cp."totalFollowers" DESC
+              ORDER BY ${creatorSearch.orderBy}
               LIMIT ${RESULTS_PER_PAGE} OFFSET ${offset}
             `),
         ),
@@ -118,7 +118,7 @@ async function queryMatches(query: string, type: SearchType, page: number) {
                 similarity(g."searchText", ${query}) AS relevance
               FROM "Game" g
               WHERE g."searchText" % ${query}
-                 OR g."searchText" ILIKE '%' || ${query} || '%'
+                 OR g."searchText" ILIKE '%' || ${escapeLike(query)} || '%'
               ORDER BY relevance DESC, g."currentViewers" DESC
               LIMIT ${RESULTS_PER_PAGE} OFFSET ${offset}
             `),
@@ -130,7 +130,7 @@ async function queryMatches(query: string, type: SearchType, page: number) {
             SELECT COUNT(*)::int AS count
             FROM "Game" g
             WHERE g."searchText" % ${query}
-               OR g."searchText" ILIKE '%' || ${query} || '%'
+               OR g."searchText" ILIKE '%' || ${escapeLike(query)} || '%'
           `),
   ]);
 
@@ -209,7 +209,7 @@ export async function generateMetadata({
 export default async function SearchPage({ searchParams }: SearchPageProps) {
   const { q, type: typeParam, page: pageParam } = await searchParams;
   const type = normalizeSearchType(typeParam);
-  const query = q?.trim() ?? "";
+  const query = typeof q === "string" ? q.trim().slice(0, 100) : "";
   const page = Math.max(1, parseInt(pageParam ?? "1", 10) || 1);
 
   const hasQuery = query.length >= 2;

@@ -12,6 +12,7 @@ import { getCreatorClipsPage } from "@/server/services/creator-clips";
 import { buildClipsJsonLd, cleanClipTitle, clipsSummary } from "@/lib/clips";
 import { ActionLink, Container } from "@/components/ui/Editorial";
 import { CreatorClipsBrowser } from "@/components/clips/CreatorClipsBrowser";
+import { serializeJsonLd } from "@/lib/json-ld";
 
 type PageProps = {
   params: Promise<{ slug: string }>;
@@ -146,11 +147,11 @@ export default async function CreatorClipsPage({ params }: PageProps) {
     <div className="noticed noticed-analytics min-h-screen">
       <script
         type="application/ld+json"
-        dangerouslySetInnerHTML={{ __html: JSON.stringify(jsonLd) }}
+        dangerouslySetInnerHTML={{ __html: serializeJsonLd(jsonLd) }}
       />
       <script
         type="application/ld+json"
-        dangerouslySetInnerHTML={{ __html: JSON.stringify(breadcrumbJsonLd) }}
+        dangerouslySetInnerHTML={{ __html: serializeJsonLd(breadcrumbJsonLd) }}
       />
 
       <Container className="py-12 sm:py-16">

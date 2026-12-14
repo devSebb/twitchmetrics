@@ -2,6 +2,11 @@ import type { Platform, PrismaClient } from "@twitchmetrics/database";
 import { Prisma } from "@twitchmetrics/database";
 import { mergeIntervals, totalMinutes } from "@twitchmetrics/core/rollups";
 import {
+  channelKey,
+  eligibleStreamRows,
+  loadChannelEligibility,
+} from "./creator-channel-eligibility";
+import {
   gameIdForName,
   indexGamesByName,
   loadGameNameSources,
@@ -423,23 +428,28 @@ export function rankPopularGameContributions(
   );
 }
 
+/**
+ * The window is the last POPULAR_GAMES_WINDOW_DAYS complete UTC days: from
+ * popularGamesWindowStart (UTC midnight, 30 days before today's) up to
+ * popularGamesWindowEnd (today's UTC midnight), which is not in it. Until
+ * 2026-12-14 it ran from 30 x 24 h before now up to now: the daily rows of
+ * the first day counted whole (31 days of them, the newest one partial)
+ * while sessions and snapshots of that day counted from the hour on.
+ */
+export function popularGamesWindowEnd(now: Date): Date {
+  return new Date(Math.floor(now.getTime() / DAY_MS) * DAY_MS);
+}
+
 export function popularGamesWindowStart(now: Date): Date {
   return new Date(
-    now.getTime() - POPULAR_GAMES_WINDOW_DAYS * 24 * 60 * 60 * 1000,
+    popularGamesWindowEnd(now).getTime() - POPULAR_GAMES_WINDOW_DAYS * DAY_MS,
   );
 }
 
-/**
- * The UTC days from the day of `since` up to today: the days `date >= since`
- * matches on a date column (Prisma compares the day, not the time).
- */
-function daysSince(since: Date, now = new Date()): Date[] {
+/** The UTC days from `since` up to the day before `until`, both midnights. */
+function windowDays(since: Date, until: Date): Date[] {
   const days: Date[] = [];
-  for (
-    let day = Math.floor(since.getTime() / DAY_MS) * DAY_MS;
-    day <= now.getTime();
-    day += DAY_MS
-  ) {
+  for (let day = since.getTime(); day < until.getTime(); day += DAY_MS) {
     days.push(new Date(day));
   }
   return days;
@@ -449,17 +459,50 @@ export async function getPopularGames(
   prisma: PrismaClient,
   options: PopularGamesOptions,
 ): Promise<PopularGame[]> {
-  const since = popularGamesWindowStart(options.now ?? new Date());
-  const accounts = await prisma.platformAccount.findMany({
+  const now = options.now ?? new Date();
+  const since = popularGamesWindowStart(now);
+  const until = popularGamesWindowEnd(now);
+  // The profile's own accounts and those of profiles merged into it.
+  const channels = await prisma.platformAccount.findMany({
     where: {
-      creatorProfileId: options.creatorProfileId,
+      creatorProfile: {
+        OR: [
+          { id: options.creatorProfileId },
+          { mergedIntoId: options.creatorProfileId },
+        ],
+      },
       platform: { in: SUPPORTED_STREAMHATCHET_PLATFORMS },
     },
     select: {
+      creatorProfileId: true,
       platform: true,
       platformUserId: true,
     },
   });
+  // Which merged copies' channels are the creator's, by Stream Hatchet's
+  // contact (creator-channel-eligibility.ts). The rows of a channel that is
+  // another contact's, or live outside the creator's, are dropped below:
+  // IShowSpeed's list held 13,720 minutes of "Always On" from Kassan247
+  // (2026-12-13).
+  const eligibility = await loadChannelEligibility(
+    prisma,
+    options.creatorProfileId,
+    channels,
+    now,
+  );
+  // The channels named in the lookups below. With the contact: every
+  // channel that counts, the merged copies' included. A merge files a
+  // copy's streams and rollups under this profile (identity/merge.ts) but
+  // not its days in Stream Hatchet's daily files, which stayed under the
+  // copy and were missed. Without it: the profile's own accounts, as
+  // before.
+  const accounts = channels.filter((channel) =>
+    eligibility.authoritative
+      ? !eligibility.excludedFromStreams.has(
+          channelKey(channel.platform, channel.platformUserId),
+        )
+      : channel.creatorProfileId === options.creatorProfileId,
+  );
 
   const rollupIdentities: Prisma.ChannelGameDailyRollupWhereInput[] = [];
   const sessionIdentities: Prisma.StreamSessionFactWhereInput[] = [];
@@ -488,10 +531,10 @@ export async function getPopularGames(
   // (platform, date, channel), and a range made Postgres walk every channel
   // of the 30 days (56 s cold for one creator, 40 ms with the list).
   const fileWhere = {
-    date: { in: daysSince(since) },
+    date: { in: windowDays(since, until) },
     OR: [{ creatorProfileId: options.creatorProfileId }, ...fileIdentities],
   };
-  const [fileRows, fileDays, rollups, sessions, snapshots] = await Promise.all([
+  const loaded = await Promise.all([
     prisma.shChannelGameDaily.findMany({
       where: fileWhere,
       select: {
@@ -514,7 +557,7 @@ export async function getPopularGames(
     }),
     prisma.channelGameDailyRollup.findMany({
       where: {
-        date: { gte: since },
+        date: { gte: since, lt: until },
         OR: [
           { creatorProfileId: options.creatorProfileId },
           ...rollupIdentities,
@@ -535,8 +578,15 @@ export async function getPopularGames(
         // A few days earlier than the window: a stream that began before it
         // can still be live inside it (Twitch streams run up to 48 h), and
         // its live time is needed to remove overlap below.
+        //
+        // Up to today's midnight, by the stream's start. A stream that
+        // began before it and ran into today (or still runs) counts whole,
+        // on the day it began: the row holds one total for the stream, not
+        // one per day, and cutting it would be a guess. One that began
+        // today waits for tomorrow.
         streamBeginsAt: {
           gte: new Date(since.getTime() - SESSION_LOOKBACK_DAYS * DAY_MS),
+          lt: until,
         },
         OR: [
           { creatorProfileId: options.creatorProfileId },
@@ -556,7 +606,7 @@ export async function getPopularGames(
     prisma.metricSnapshot.findMany({
       where: {
         creatorProfileId: options.creatorProfileId,
-        snapshotAt: { gte: since },
+        snapshotAt: { gte: since, lt: until },
         extendedMetrics: { not: Prisma.DbNull },
       },
       select: {
@@ -565,6 +615,12 @@ export async function getPopularGames(
       },
     }),
   ]);
+  const [everyFileRow, everyFileDay, everyRollup, everySession, snapshots] =
+    loaded;
+  const fileRows = eligibleStreamRows(eligibility, everyFileRow);
+  const fileDays = eligibleStreamRows(eligibility, everyFileDay);
+  const rollups = eligibleStreamRows(eligibility, everyRollup);
+  const sessions = eligibleStreamRows(eligibility, everySession);
 
   // Prefer the strongest available source per platform. This prevents the
   // profile files, daily rollups, session facts, and snapshots from counting

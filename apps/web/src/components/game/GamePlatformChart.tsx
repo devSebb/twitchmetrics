@@ -60,9 +60,13 @@ function summaryLine(
       ? `${period} avg ${formatNumber(summary.avgChannels.total)}`
       : null;
   }
-  return summary.avgViewers.total > 0
-    ? `${period} avg ${formatNumber(summary.avgViewers.total)} · peak ${formatNumber(summary.peakViewers)}`
-    : null;
+  const avg = summary.avgViewers.total;
+  const peak = summary.peakViewers;
+  const figures = [
+    avg > 0 && `avg ${formatNumber(avg)}`,
+    peak > 0 && `peak ${formatNumber(peak)}`,
+  ].filter(Boolean);
+  return figures.length ? `${period} ${figures.join(" · ")}` : null;
 }
 
 const utcDay = new Intl.DateTimeFormat("en-US", {
@@ -179,6 +183,10 @@ export function GamePlatformChart({
           }
           onRetry={() => void refetch()}
         />
+      ) : summary && data && !Object.keys(data.series.viewers).length ? (
+        <p className="text-sm text-n-slate">
+          Only summary figures are available for this period.
+        </p>
       ) : (
         <BaseChart option={option} height={height} loading={isLoading} />
       )}

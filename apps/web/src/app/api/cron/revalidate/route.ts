@@ -22,11 +22,13 @@ const log = createLogger("cron-revalidate");
  * week to 2026-12-03), which sends `Authorization: Bearer $CRON_SECRET`.
  */
 const PAGES: { path: string; type?: "page" | "layout" }[] = [
-  { path: "/creator/[slug]", type: "page" },
-  { path: "/creator/[slug]/clips", type: "page" },
-  { path: "/game/[slug]", type: "page" },
+  // Typed paths must match the App Router's cache tags, including route
+  // groups. Only a concrete URL (such as /creators) omits the group.
+  { path: "/(public)/creator/[slug]", type: "page" },
+  { path: "/(public)/creator/[slug]/clips", type: "page" },
+  { path: "/(public)/game/[slug]", type: "page" },
   { path: "/creators" },
-  { path: "/rankings", type: "layout" },
+  { path: "/(public)/rankings", type: "layout" },
 ];
 
 export async function GET(request: Request) {

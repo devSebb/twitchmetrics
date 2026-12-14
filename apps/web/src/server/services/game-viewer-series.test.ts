@@ -1,7 +1,10 @@
 import { describe, expect, it } from "vitest";
 import {
   applyGameFile,
+  type DayPeaks,
   type GameFileSlot,
+  type GameFileSlots,
+  buildGameGrid,
   buildGameSeries,
   columnTotals,
   dailyAverageKey,
@@ -9,6 +12,8 @@ import {
   outageDays,
   slotTotals,
   summarizeGameSeries,
+  trimGameSeries,
+  windowSince,
   SLOT_MS,
   type GameSeries,
   type SeriesPlatform,
@@ -257,6 +262,83 @@ describe("summarizeGameSeries", () => {
     expect(summary.peakViewers).toBe(5_000);
   });
 
+  describe("the last 24 hours by time", () => {
+    const DAY_MS = DAY_SLOTS * SLOT_MS;
+    // The window a period's chart loads, by the route's rule.
+    const windowOf = (
+      readings: SeriesReading[],
+      until: Date,
+      periodMs: number,
+    ) =>
+      buildGameSeries({
+        readings,
+        since: windowSince(until, periodMs),
+        until,
+      });
+    // One Twitch reading in every slot, so nothing is carried.
+    const everySlot = (
+      from: number,
+      to: number,
+      peaks: Record<number, number>,
+    ) =>
+      Array.from({ length: to - from + 1 }, (_, i) =>
+        reading("twitch", false, from + i, peaks[from + i] ?? 100),
+      );
+
+    it("leaves out the slot that starts exactly 24 hours before the end", () => {
+      // CS2, QA 2026-12-14: header 617,052, the 24h chart "peak 1,626,317".
+      const until = slot(96);
+      const readings = everySlot(40, 96, { 48: 1_626_317, 70: 617_052 });
+      const day = windowOf(readings, until, DAY_MS);
+      expect(day.slots).toHaveLength(DAY_SLOTS);
+      expect(day.slots[0]).toBe(slot(49).toISOString());
+      const chart = summarizeGameSeries(day);
+      expect(chart.peakViewers24h.total).toBe(617_052);
+      expect(chart.peakViewers).toBe(617_052);
+      // The header reads the 7d window: the same 24 hours, and the week's
+      // peak is still the week's.
+      const header = summarizeGameSeries(windowOf(readings, until, 7 * DAY_MS));
+      expect(header.peakViewers24h.total).toBe(617_052);
+      expect(header.peakViewers).toBe(1_626_317);
+    });
+
+    it("does the same for an end between two slots", () => {
+      // The end minus 24 hours is 7 minutes into slot 48: its reading is
+      // older than that, and slot 49 is the first inside.
+      const until = new Date(slot(96).getTime() + 7 * 60_000);
+      const readings = everySlot(40, 96, { 48: 9_000, 49: 7_000 });
+      const day = windowOf(readings, until, DAY_MS);
+      expect(day.slots).toHaveLength(DAY_SLOTS);
+      expect(day.slots[0]).toBe(slot(49).toISOString());
+      expect(day.slots.at(-1)).toBe(slot(96).toISOString());
+      const chart = summarizeGameSeries(day);
+      expect(chart.peakViewers24h.total).toBe(7_000);
+      expect(chart.peakViewers).toBe(7_000);
+      const header = summarizeGameSeries(windowOf(readings, until, 7 * DAY_MS));
+      expect(header.peakViewers24h.total).toBe(7_000);
+      expect(header.peakViewers).toBe(9_000);
+    });
+
+    it("doesn't reach further back when the last slots have no value", () => {
+      // Readings stop at slot 91 and are carried to 93; 94 to 96 are empty
+      // and trimmed. Counted in slots, the last 48 would start at slot 46.
+      const until = slot(96);
+      const series = buildGameSeries({
+        readings: everySlot(40, 91, { 47: 5_000, 60: 300 }),
+        since: slot(0),
+        until,
+      });
+      expect(series.slots.at(-1)).toBe(slot(93).toISOString());
+      const summary = summarizeGameSeries(series);
+      expect(summary.peakViewers24h.total).toBe(300);
+      expect(summary.peakViewers24h.rows.map((row) => row.value)).toEqual([
+        300,
+      ]);
+      expect(summary.peakViewers).toBe(5_000);
+      expect(series.until).toBe(until.toISOString());
+    });
+  });
+
   it("says since when for a platform that starts more than a day in", () => {
     const summary = summarizeGameSeries(
       seriesOf({
@@ -270,6 +352,152 @@ describe("summarizeGameSeries", () => {
       null,
       slot(DAY_SLOTS * 2).toISOString(),
     ]);
+  });
+});
+
+describe("windowSince", () => {
+  const DAY_MS = 24 * 60 * 60 * 1000;
+  // The window's first slot: the one `since` falls in.
+  const firstSlot = (since: Date) =>
+    new Date(Math.floor(since.getTime() / SLOT_MS) * SLOT_MS).toISOString();
+
+  it("starts a 24h window at the first slot after the end minus 24 hours", () => {
+    const aligned = windowSince(new Date("2026-12-14T15:00:00Z"), DAY_MS);
+    expect(aligned.toISOString()).toBe("2026-12-13T15:30:00.000Z");
+    const unaligned = windowSince(new Date("2026-12-14T15:07:00Z"), DAY_MS);
+    expect(unaligned.toISOString()).toBe("2026-12-13T15:37:00.000Z");
+    expect(firstSlot(unaligned)).toBe("2026-12-13T15:30:00.000Z");
+    expect(
+      firstSlot(windowSince(new Date("2026-12-14T15:20:00Z"), DAY_MS)),
+    ).toBe("2026-12-13T15:30:00.000Z");
+  });
+
+  it("leaves the 7d and 30d windows as they were", () => {
+    for (const until of ["2026-12-14T15:00:00Z", "2026-12-14T15:07:00Z"]) {
+      for (const days of [7, 30]) {
+        expect(windowSince(new Date(until), days * DAY_MS).getTime()).toBe(
+          Date.parse(until) - days * DAY_MS,
+        );
+      }
+    }
+  });
+});
+
+describe("the grid, the file, then the trim", () => {
+  // Three whole UTC days, and the order the loader works in: the trim comes
+  // after the file, so what only the file knows is not cut off.
+  const DAY_SLOTS = 48;
+  const loaded = (readings: SeriesReading[], file: GameFileSlots) =>
+    trimGameSeries(
+      applyGameFile(
+        buildGameGrid({
+          readings,
+          since: slot(0),
+          until: slot(3 * DAY_SLOTS - 1),
+        }),
+        file,
+      ),
+    );
+  const secondDay = Array.from({ length: DAY_SLOTS }, (_, i) =>
+    slot(DAY_SLOTS + i),
+  );
+  const fileSlot = (viewers: number, peak: number): GameFileSlot => ({
+    viewers,
+    channels: 8,
+    peak,
+    liveMinutes: 30,
+  });
+  const noFile = { platforms: {}, peakTotals: new Map<number, number>() };
+
+  it("keeps a day that is in the per-minute file only", () => {
+    const series = loaded([], {
+      platforms: {
+        twitch: new Map(
+          secondDay.map((start) => [start.getTime(), fileSlot(100, 300)]),
+        ),
+      },
+      peakTotals: new Map(secondDay.map((start) => [start.getTime(), 300])),
+    });
+    expect(series.slots).toEqual(secondDay.map((start) => start.toISOString()));
+    expect(series.viewers).toEqual({ twitch: secondDay.map(() => 100) });
+    expect(series.channels).toEqual({ twitch: secondDay.map(() => 8) });
+    expect(series.peaks?.twitch).toEqual(secondDay.map(() => 300));
+    expect(series.peakTotals).toEqual(secondDay.map(() => 300));
+    const summary = summarizeGameSeries(series);
+    expect(summary.avgViewers.total).toBe(100);
+    expect(summary.peakViewers).toBe(300);
+  });
+
+  it("keeps a quiet day that is in the daily file only", () => {
+    const series = loaded([], {
+      ...noFile,
+      days: {
+        kick: new Map([[secondDay[0]!.getTime(), { watched: 600, live: 60 }]]),
+      },
+    });
+    expect(series.slots).toEqual(secondDay.map((start) => start.toISOString()));
+    expect(series.dayTotals).toEqual({
+      kick: { "2026-11-21": { watched: 600, live: 60 } },
+    });
+    expect(series.viewers).toEqual({});
+    expect(summarizeGameSeries(series).avgViewers.total).toBe(10);
+    expect(summarizeGameSeries(series).avgViewers.rows).toEqual([
+      { platform: "kick", value: 10, since: null },
+    ]);
+  });
+
+  it("is empty when neither the readings nor the file have anything", () => {
+    const series = loaded([], noFile);
+    expect(series.slots).toEqual([]);
+    expect(series.viewers).toEqual({});
+    expect(series.channels).toEqual({});
+    expect(summarizeGameSeries(series)).toEqual({
+      avgViewers: { rows: [], total: 0 },
+      avgChannels: { rows: [], total: 0 },
+      peakViewers24h: { rows: [], total: 0 },
+      peakViewers: 0,
+    });
+  });
+
+  it("keeps the file's slots before the first and after the last reading", () => {
+    // Twitch is read in slots 10 to 20 (and carried to 22); the per-minute
+    // file has Kick in slot 5 and in slot 30 only.
+    const readings = Array.from({ length: 11 }, (_, i) =>
+      reading("twitch", false, 10 + i, 90),
+    );
+    const series = loaded(readings, {
+      platforms: {
+        kick: new Map([
+          [slot(5).getTime(), fileSlot(40, 70)],
+          [slot(30).getTime(), fileSlot(20, 25)],
+        ]),
+      },
+      peakTotals: new Map([
+        [slot(5).getTime(), 70],
+        [slot(30).getTime(), 25],
+      ]),
+    });
+    expect(series.slots[0]).toBe(slot(5).toISOString());
+    expect(series.slots.at(-1)).toBe(slot(30).toISOString());
+    expect(series.viewers.kick?.[0]).toBe(40);
+    expect(series.viewers.kick?.at(-1)).toBe(20);
+    expect(series.peaks?.kick?.[0]).toBe(70);
+    expect(series.viewers.twitch?.[5]).toBe(90);
+    expect(series.viewers.twitch?.[0]).toBeNull();
+  });
+
+  it("trims to the readings as before when the file has nothing", () => {
+    const readings = [
+      reading("twitch", false, 3, 90),
+      reading("twitch", false, 7, 80),
+    ];
+    const input = { readings, since: slot(0), until: slot(3 * DAY_SLOTS - 1) };
+    expect(loaded(readings, noFile)).toEqual(buildGameSeries(input));
+    expect(buildGameGrid(input).slots).toHaveLength(3 * DAY_SLOTS);
+    // The last reading is carried for two slots.
+    expect(buildGameSeries(input).slots).toEqual(
+      [3, 4, 5, 6, 7, 8, 9].map((i) => slot(i).toISOString()),
+    );
   });
 });
 
@@ -439,6 +667,16 @@ describe("applyGameFile", () => {
       [slot(1).getTime(), 90],
     ]),
   };
+  // A day's peak in the daily file from one spelling of the game, with its
+  // time or without.
+  const timedPeak = (peak: number, at: number): DayPeaks => ({
+    timed: [{ peak, at }],
+    untimed: null,
+  });
+  const untimedPeak = (peak: number): DayPeaks => ({
+    timed: [],
+    untimed: peak,
+  });
 
   it("takes the file's slots and keeps readings where it has none", () => {
     const applied = applyGameFile(series, file);
@@ -512,6 +750,80 @@ describe("applyGameFile", () => {
     expect(summary.avgViewers.total).toBe(225);
   });
 
+  describe("a slot the game was live in for part of it", () => {
+    const sparse = (slots: [viewers: number, minutes: number][]) => ({
+      platforms: {
+        twitch: new Map(
+          slots.map(([viewers, minutes], i) => [
+            slot(i).getTime(),
+            fileSlot((viewers * minutes) / 30, viewers, minutes),
+          ]),
+        ),
+      },
+      peakTotals: new Map(
+        slots.map(([viewers], i) => [slot(i).getTime(), viewers]),
+      ),
+      liveTotals: new Map(
+        slots.map(([, minutes], i) => [slot(i).getTime(), minutes]),
+      ),
+    });
+    const empty = (count: number): GameSeries => ({
+      slots: series.slots.slice(0, count),
+      viewers: {},
+      channels: {},
+    });
+
+    it("averages from the exact watch time, not the slot's rounded mean", () => {
+      // 20 viewers for 16 of the 30 minutes: a mean of 10.67, shown as 11.
+      // Counted from the 11, the average was 11 * 30 / 16 = 21, above the
+      // peak of 20.
+      const applied = applyGameFile(empty(1), sparse([[20, 16]]));
+      expect(applied.viewers.twitch).toEqual([11]);
+      expect(applied.viewerMinutes?.twitch?.[0]).toBeCloseTo(320, 6);
+      const summary = summarizeGameSeries(applied);
+      expect(summary.avgViewers.rows.map((row) => row.value)).toEqual([20]);
+      expect(summary.avgViewers.total).toBe(20);
+      expect(summary.peakViewers24h.rows.map((row) => row.value)).toEqual([20]);
+      expect(summary.peakViewers).toBe(20);
+    });
+
+    it("stays at or under the peak over several such slots", () => {
+      // 20 viewers for 16 and for 7 minutes, then 18 for 1 minute: means of
+      // 10.67, 4.67 and 0.6, shown as 11, 5 and 1. From those the average
+      // was 17 * 30 / 24 = 21; the watch time is 478 minutes over 24.
+      const applied = applyGameFile(
+        empty(3),
+        sparse([
+          [20, 16],
+          [20, 7],
+          [18, 1],
+        ]),
+      );
+      expect(applied.viewers.twitch).toEqual([11, 5, 1]);
+      const summary = summarizeGameSeries(applied);
+      const exact = Math.round((20 * 16 + 20 * 7 + 18 * 1) / (16 + 7 + 1));
+      expect(exact).toBe(20);
+      expect(summary.avgViewers.rows.map((row) => row.value)).toEqual([exact]);
+      expect(summary.avgViewers.total).toBe(exact);
+      expect(summary.peakViewers).toBe(20);
+      expect(summary.avgViewers.total).toBeLessThanOrEqual(summary.peakViewers);
+    });
+
+    it("leaves a reading's watch time as its value for the whole slot", () => {
+      // The file covers the first slot; the second is a reading of 90.
+      const applied = applyGameFile(
+        { ...empty(2), viewers: { twitch: [50, 90] } },
+        sparse([[20, 16]]),
+      );
+      expect(applied.viewerMinutes?.twitch?.[1]).toBeNull();
+      const summary = summarizeGameSeries(applied);
+      // 320 + 90 * 30 viewer-minutes over 16 + 30 minutes.
+      expect(summary.avgViewers.rows.map((row) => row.value)).toEqual([
+        Math.round((320 + 2700) / 46),
+      ]);
+    });
+  });
+
   it("takes a quiet day's watch time and live minutes from the daily file", () => {
     // A whole UTC day with no per-minute data: 600 viewer-minutes over 60
     // live minutes, whatever the day's readings say.
@@ -532,6 +844,487 @@ describe("applyGameFile", () => {
     const summary = summarizeGameSeries(applyGameFile(day, file));
     expect(summary.avgViewers.rows[0]?.value).toBe(10);
     expect(summary.avgViewers.total).toBe(10);
+  });
+
+  describe("a quiet day's peak", () => {
+    // Dream Corps, QA 2026-12-14: a 7d average of 2 over a 7d peak of 1. A
+    // week on Kick, live on its fourth day only: 120 viewer-minutes over 60
+    // live minutes in the daily file, and one of our readings caught 1.
+    const DAY_MS = 24 * 60 * 60 * 1000;
+    const quietDay = T0 + 3 * DAY_MS;
+    const week: GameSeries = {
+      slots: Array.from({ length: 7 * 48 }, (_, i) => slot(i).toISOString()),
+      viewers: {
+        kick: Array.from({ length: 7 * 48 }, (_, i) =>
+          i === 3 * 48 + 10 ? 1 : 0,
+        ),
+      },
+      channels: {},
+    };
+    const file = {
+      platforms: {},
+      peakTotals: new Map<number, number>(),
+      days: { kick: new Map([[quietDay, { watched: 120, live: 60 }]]) },
+    };
+    const withoutPeaks = {
+      avgViewers: {
+        rows: [{ platform: "kick", value: 2, since: null }],
+        total: 2,
+      },
+      avgChannels: { rows: [], total: 0 },
+      peakViewers24h: {
+        rows: [{ platform: "kick", value: 0, since: null }],
+        total: 0,
+      },
+      peakViewers: 1,
+    };
+
+    it("is as before when the daily file gives no peak", () => {
+      const applied = applyGameFile(week, file);
+      expect("dayPeaks" in applied).toBe(false);
+      expect(summarizeGameSeries(applied)).toEqual(withoutPeaks);
+    });
+
+    it("comes from the daily file, like the day's average", () => {
+      const applied = applyGameFile(week, {
+        ...file,
+        dayPeaks: {
+          // The second is a day with no totals from the daily file: its
+          // slots have their own values, so its daily peak is not taken,
+          // with its time or without.
+          kick: new Map([
+            [quietDay, untimedPeak(3)],
+            [
+              quietDay + DAY_MS,
+              { ...timedPeak(50, quietDay + DAY_MS + 60_000), untimed: 50 },
+            ],
+          ]),
+        },
+      });
+      const summary = summarizeGameSeries(applied);
+      expect(summary.peakViewers).toBe(3);
+      expect(applied.dayPeaks).toEqual({ kick: { "2026-11-23": 3 } });
+      expect(applied.peaks).toEqual({});
+      expect(summary.avgViewers.total).toBe(2);
+      expect(summary.avgViewers.total).toBeLessThanOrEqual(summary.peakViewers);
+      // Only the whole-window peak: the peak has no time and its day is not
+      // in the last 24 hours, so everything else stays as it was.
+      expect(summary).toEqual({ ...withoutPeaks, peakViewers: 3 });
+    });
+  });
+
+  describe("a quiet day's peak and its time", () => {
+    const DAY_MS = 24 * 60 * 60 * 1000;
+    const at = (iso: string) => Date.parse(iso);
+    // A reading of 0 in every slot from `from` on, and `seen` where given
+    // (by the slot's ISO start).
+    const quiet = (
+      platform: SeriesPlatform,
+      from: string,
+      until: Date,
+      seen: Record<string, number> = {},
+    ) => {
+      const readings: SeriesReading[] = [];
+      for (let time = at(from); time <= until.getTime(); time += SLOT_MS) {
+        readings.push({
+          platform,
+          live: false,
+          at: new Date(time),
+          viewers: seen[new Date(time).toISOString()] ?? 0,
+          channels: 1,
+        });
+      }
+      return readings;
+    };
+    // A period's series as the page and the route load it.
+    const load = (readings: SeriesReading[], until: Date, periodMs: number) =>
+      buildGameSeries({
+        readings,
+        since: windowSince(until, periodMs),
+        until,
+      });
+    const noSlots = { platforms: {}, peakTotals: new Map<number, number>() };
+
+    // Dream Corps on Twitch, 2026-12-09 (QA 2026-12-14): the daily file has
+    // 137 viewer-minutes over 88 live minutes and a peak of 3 at 20:56; our
+    // readings caught 1.
+    const dec9 = at("2026-12-09T00:00:00Z");
+    const dreamCorps = quiet(
+      "twitch",
+      "2026-12-03T00:00:00Z",
+      new Date("2026-12-14T15:00:00Z"),
+      { "2026-12-09T20:30:00.000Z": 1, "2026-12-09T21:00:00.000Z": 1 },
+    );
+    const days = { twitch: new Map([[dec9, { watched: 137, live: 88 }]]) };
+    const peakAt = (time: number | null) => ({
+      ...noSlots,
+      days,
+      dayPeaks: {
+        twitch: new Map([
+          [dec9, time === null ? untimedPeak(3) : timedPeak(3, time)],
+        ]),
+      },
+    });
+    const timed = peakAt(at("2026-12-09T20:56:00Z"));
+    // The loader's order on a period's window: the grid, the file, the trim.
+    const loaded = (
+      readings: SeriesReading[],
+      file: GameFileSlots,
+      until: Date,
+      periodMs: number,
+    ) =>
+      trimGameSeries(
+        applyGameFile(
+          buildGameGrid({
+            readings,
+            since: windowSince(until, periodMs),
+            until,
+          }),
+          file,
+        ),
+      );
+
+    it("is the week's peak, so the average is not above it", () => {
+      const week = load(
+        dreamCorps,
+        new Date("2026-12-14T15:00:00Z"),
+        7 * DAY_MS,
+      );
+      const before = summarizeGameSeries(
+        applyGameFile(week, { ...noSlots, days }),
+      );
+      expect(before.avgViewers.rows.map((row) => row.value)).toEqual([2]);
+      expect(before.peakViewers).toBe(1);
+
+      const applied = applyGameFile(week, timed);
+      // In its slot, and not with its whole day as well.
+      expect(applied.dayPeaks).toBeUndefined();
+      expect(
+        applied.peaks?.twitch?.[week.slots.indexOf("2026-12-09T20:30:00.000Z")],
+      ).toBe(3);
+      const summary = summarizeGameSeries(applied);
+      expect(summary.peakViewers).toBe(3);
+      expect(summary.avgViewers).toEqual(before.avgViewers);
+      expect(summary.avgViewers.total).toBe(2);
+      expect(summary.avgViewers.total).toBeLessThanOrEqual(summary.peakViewers);
+    });
+
+    it("is not in the 24-hour peak when its slot is older than that", () => {
+      const week = load(
+        dreamCorps,
+        new Date("2026-12-14T15:00:00Z"),
+        7 * DAY_MS,
+      );
+      const summary = summarizeGameSeries(applyGameFile(week, timed));
+      expect(summary.peakViewers24h).toEqual({
+        rows: [{ platform: "twitch", value: 0, since: null }],
+        total: 0,
+      });
+      expect(summary.peakViewers).toBe(3);
+    });
+
+    it("counts a peak without a time when the 24 hours are exactly its day", () => {
+      // An end in the day's last slot: the 24h window is the UTC day.
+      const until = new Date("2026-12-09T23:45:00Z");
+      const untimed = peakAt(null);
+      const day = load(dreamCorps, until, DAY_MS);
+      expect(day.slots).toHaveLength(48);
+      expect(day.slots[0]).toBe("2026-12-09T00:00:00.000Z");
+      const chart = summarizeGameSeries(applyGameFile(day, untimed));
+      expect(chart.peakViewers24h.rows.map((row) => row.value)).toEqual([3]);
+      expect(chart.peakViewers24h.total).toBe(3);
+      expect(chart.peakViewers).toBe(3);
+      // The header's 7d window ends at the same moment: the same 24 hours.
+      const header = summarizeGameSeries(
+        applyGameFile(load(dreamCorps, until, 7 * DAY_MS), untimed),
+      );
+      expect(header.peakViewers24h.total).toBe(3);
+      expect(header.peakViewers).toBe(3);
+    });
+
+    it("leaves a peak without a time out of 24 hours that cut its day", () => {
+      const until = new Date("2026-12-10T15:00:00Z");
+      const untimed = peakAt(null);
+      const chart = summarizeGameSeries(
+        applyGameFile(load(dreamCorps, until, DAY_MS), untimed),
+      );
+      expect(chart.peakViewers24h.total).toBe(1);
+      expect(chart.peakViewers).toBe(1);
+      const header = summarizeGameSeries(
+        applyGameFile(load(dreamCorps, until, 7 * DAY_MS), untimed),
+      );
+      expect(header.peakViewers24h.total).toBe(1);
+      expect(header.peakViewers).toBe(3);
+    });
+
+    it("counts in a 24h window by its slot, and not from the expired slot", () => {
+      // The 24 hours start after 15:00 on the 9th. Twitch peaked at 15:10,
+      // in the slot that expired; Kick at 20:56, inside.
+      const until = new Date("2026-12-10T15:00:00Z");
+      const readings = [
+        ...quiet("twitch", "2026-12-03T00:00:00Z", until),
+        ...quiet("kick", "2026-12-03T00:00:00Z", until),
+      ];
+      const file = {
+        ...noSlots,
+        days: {
+          twitch: new Map([[dec9, { watched: 137, live: 88 }]]),
+          kick: new Map([[dec9, { watched: 40, live: 30 }]]),
+        },
+        dayPeaks: {
+          twitch: new Map([[dec9, timedPeak(9, at("2026-12-09T15:10:00Z"))]]),
+          kick: new Map([[dec9, timedPeak(4, at("2026-12-09T20:56:00Z"))]]),
+        },
+      };
+      const day = load(readings, until, DAY_MS);
+      expect(day.slots[0]).toBe("2026-12-09T15:30:00.000Z");
+      const chart = summarizeGameSeries(applyGameFile(day, file));
+      expect(chart.peakViewers24h.rows.map((row) => row.value)).toEqual([0, 4]);
+      expect(chart.peakViewers24h.total).toBe(4);
+      expect(chart.peakViewers).toBe(4);
+      const header = summarizeGameSeries(
+        applyGameFile(load(readings, until, 7 * DAY_MS), file),
+      );
+      expect(header.peakViewers24h).toEqual(chart.peakViewers24h);
+      expect(header.peakViewers).toBe(9);
+    });
+
+    it("adds the other platforms' readings to a peak, never another peak", () => {
+      const until = new Date("2026-12-14T15:00:00Z");
+      const from = "2026-12-03T00:00:00Z";
+      const readings = [
+        ...quiet("twitch", from, until, { "2026-12-09T20:30:00.000Z": 1 }),
+        ...quiet("kick", from, until, { "2026-12-09T20:30:00.000Z": 2 }),
+        ...quiet("youtube", from, until, {
+          "2026-12-09T20:30:00.000Z": 5,
+          "2026-12-10T10:00:00.000Z": 5,
+        }),
+      ];
+      const week = load(readings, until, 7 * DAY_MS);
+      const dec10 = dec9 + DAY_MS;
+      const totals = { watched: 137, live: 88 };
+      const twitchPeak = new Map([
+        [dec9, timedPeak(30, at("2026-12-09T20:56:00Z"))],
+      ]);
+      // Kick peaks on another day: each moment is one peak plus readings.
+      const apart = summarizeGameSeries(
+        applyGameFile(week, {
+          ...noSlots,
+          days: {
+            twitch: new Map([[dec9, totals]]),
+            kick: new Map([[dec10, totals]]),
+          },
+          dayPeaks: {
+            twitch: twitchPeak,
+            kick: new Map([[dec10, timedPeak(20, at("2026-12-10T10:05:00Z"))]]),
+          },
+        }),
+      );
+      // 30 + Kick's 2 + YouTube's 5, over 20 + 0 + 5.
+      expect(apart.peakViewers).toBe(37);
+      // Kick peaks in Twitch's slot: 30 + 5 over 20 + 5, not 30 + 20.
+      const together = summarizeGameSeries(
+        applyGameFile(week, {
+          ...noSlots,
+          days: {
+            twitch: new Map([[dec9, totals]]),
+            kick: new Map([[dec9, totals]]),
+          },
+          dayPeaks: {
+            twitch: twitchPeak,
+            kick: new Map([[dec9, timedPeak(20, at("2026-12-09T20:40:00Z"))]]),
+          },
+        }),
+      );
+      expect(together.peakViewers).toBe(35);
+    });
+
+    it("keeps a reading that is above the daily file's peak", () => {
+      const until = new Date("2026-12-14T15:00:00Z");
+      const week = load(
+        quiet("twitch", "2026-12-03T00:00:00Z", until, {
+          "2026-12-09T20:30:00.000Z": 5,
+        }),
+        until,
+        7 * DAY_MS,
+      );
+      expect(summarizeGameSeries(applyGameFile(week, timed)).peakViewers).toBe(
+        5,
+      );
+    });
+
+    describe("of a game with several spellings", () => {
+      const spellings = (...timed: [peak: number, iso: string][]) => ({
+        ...noSlots,
+        days,
+        dayPeaks: {
+          twitch: new Map([
+            [
+              dec9,
+              {
+                timed: timed.map(([peak, iso]) => ({ peak, at: at(iso) })),
+                untimed: null,
+              },
+            ],
+          ]),
+        },
+      });
+      const until = new Date("2026-12-10T15:00:00Z");
+
+      it("counts the spelling that peaked inside the 24 hours, not the higher one before", () => {
+        // The 24 hours start after 15:00 on the 9th: one spelling peaked at
+        // 100 at 10:00, another at 60 at 20:56.
+        const file = spellings(
+          [100, "2026-12-09T10:00:00Z"],
+          [60, "2026-12-09T20:56:00Z"],
+        );
+        // With no reading of ours at all, and with them.
+        for (const readings of [[], dreamCorps]) {
+          const chart = summarizeGameSeries(
+            loaded(readings, file, until, DAY_MS),
+          );
+          expect(chart.peakViewers24h.total).toBe(60);
+          expect(chart.peakViewers).toBe(60);
+          const header = summarizeGameSeries(
+            loaded(readings, file, until, 7 * DAY_MS),
+          );
+          expect(header.peakViewers24h.total).toBe(60);
+          expect(header.peakViewers24h).toEqual(chart.peakViewers24h);
+          expect(header.peakViewers).toBe(100);
+        }
+        const rows = summarizeGameSeries(
+          loaded(dreamCorps, file, until, DAY_MS),
+        ).peakViewers24h.rows;
+        expect(rows).toEqual([{ platform: "twitch", value: 60, since: null }]);
+      });
+
+      it("counts the higher of two that peaked inside the 24 hours", () => {
+        // In two slots, and then in one.
+        for (const later of ["2026-12-09T22:10:00Z", "2026-12-09T20:35:00Z"]) {
+          const file = spellings([60, "2026-12-09T20:56:00Z"], [45, later]);
+          const chart = summarizeGameSeries(loaded([], file, until, DAY_MS));
+          expect(chart.peakViewers24h.total).toBe(60);
+          expect(chart.peakViewers24h.rows).toEqual([
+            { platform: "twitch", value: 60, since: null },
+          ]);
+          expect(chart.peakViewers).toBe(60);
+          const header = summarizeGameSeries(
+            loaded([], file, until, 7 * DAY_MS),
+          );
+          expect(header.peakViewers24h.total).toBe(60);
+          expect(header.peakViewers).toBe(60);
+        }
+      });
+
+      it("counts a peak without a time on a whole day inside the 24 hours", () => {
+        // An end in the day's last slot, and no reading of ours.
+        const end = new Date("2026-12-09T23:45:00Z");
+        const file = {
+          ...noSlots,
+          days,
+          dayPeaks: { twitch: new Map([[dec9, untimedPeak(3)]]) },
+        };
+        const day = loaded([], file, end, DAY_MS);
+        expect(day.slots).toHaveLength(48);
+        expect(day.dayPeaks).toEqual({ twitch: { "2026-12-09": 3 } });
+        const chart = summarizeGameSeries(day);
+        expect(chart.peakViewers24h.total).toBe(3);
+        expect(chart.peakViewers24h.rows).toEqual([
+          { platform: "twitch", value: 3, since: null },
+        ]);
+        expect(chart.peakViewers).toBe(3);
+        const header = summarizeGameSeries(loaded([], file, end, 7 * DAY_MS));
+        expect(header.peakViewers24h.total).toBe(3);
+        expect(header.peakViewers).toBe(3);
+      });
+    });
+  });
+
+  it("ignores a daily peak's time that is outside its own UTC day", () => {
+    // Two whole days; the first day's peak is stamped on the second.
+    const slots = Array.from({ length: 96 }, (_, i) => slot(i));
+    const twoDays: GameSeries = {
+      slots: slots.map((start) => start.toISOString()),
+      viewers: { kick: slots.map(() => 0) },
+      channels: {},
+      until: slot(95).toISOString(),
+    };
+    const applied = applyGameFile(twoDays, {
+      platforms: {},
+      peakTotals: new Map(),
+      days: { kick: new Map([[T0, { watched: 120, live: 60 }]]) },
+      dayPeaks: {
+        kick: new Map([[T0, timedPeak(30, slot(60).getTime())]]),
+      },
+    });
+    expect(applied.peaks).toEqual({});
+    expect(applied.dayPeaks).toEqual({ kick: { "2026-11-20": 30 } });
+    const summary = summarizeGameSeries(applied);
+    expect(summary.peakViewers24h.total).toBe(0);
+    expect(summary.peakViewers).toBe(30);
+  });
+
+  it("leaves the daily file's peak out of a day the per-minute file covers", () => {
+    // Twitch's whole day is in the per-minute file, with 300 as its highest
+    // minute; the daily file says 500 for the same day, five minutes in, and
+    // 700 from a spelling with no time.
+    const slots = Array.from({ length: 48 }, (_, i) => slot(i));
+    const day: GameSeries = {
+      slots: slots.map((start) => start.toISOString()),
+      viewers: { twitch: slots.map(() => 100) },
+      channels: {},
+    };
+    const perMinute = {
+      platforms: {
+        twitch: new Map(
+          slots.map((start) => [start.getTime(), fileSlot(100, 300)]),
+        ),
+      },
+      peakTotals: new Map(slots.map((start) => [start.getTime(), 300])),
+      days: { twitch: new Map([[T0, { watched: 600, live: 60 }]]) },
+    };
+    const before = applyGameFile(day, perMinute);
+    const applied = applyGameFile(day, {
+      ...perMinute,
+      dayPeaks: {
+        twitch: new Map([
+          [T0, { ...timedPeak(500, T0 + 5 * 60_000), untimed: 700 }],
+        ]),
+      },
+    });
+    expect(applied).toEqual(before);
+    expect(applied.peaks?.twitch?.[0]).toBe(300);
+    expect("dayPeaks" in applied).toBe(false);
+    expect(summarizeGameSeries(applied)).toEqual(summarizeGameSeries(before));
+    expect(summarizeGameSeries(applied).peakViewers).toBe(300);
+  });
+
+  it("keeps a platform's reading next to the per-minute file's total", () => {
+    // Twitch has the per-minute file; Kick's day is in the daily file only,
+    // with a peak of 40 in the first slot. The window cuts the day.
+    const withKick = {
+      ...series,
+      viewers: { ...series.viewers, kick: [7, 7, 7] },
+    };
+    const before = summarizeGameSeries(applyGameFile(withKick, file));
+    // The file's highest minute plus YouTube's and Kick's readings.
+    expect(before.peakViewers).toBe(317);
+    const applied = applyGameFile(withKick, {
+      ...file,
+      days: { kick: new Map([[T0, { watched: 600, live: 60 }]]) },
+      dayPeaks: {
+        kick: new Map([[T0, timedPeak(40, T0 + 5 * 60_000)]]),
+      },
+    });
+    expect(applied.dayTotals).toBeUndefined();
+    expect(applied.dayPeaks).toBeUndefined();
+    expect(applied.peaks?.kick).toEqual([40, null, null]);
+    const summary = summarizeGameSeries(applied);
+    expect(summary.peakViewers).toBe(317);
+    expect(summary.peakViewers24h.rows.map((row) => row.value)).toEqual([
+      300, 40, 10,
+    ]);
+    expect(summary.avgViewers).toEqual(before.avgViewers);
   });
 
   it("counts a reading with viewers as a whole slot and skips empty ones", () => {

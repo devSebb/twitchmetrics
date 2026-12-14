@@ -1,5 +1,12 @@
 import { describe, expect, it } from "vitest";
-import { topStreamsPerDay, type StreamRow } from "./game-recent-streams";
+import { mergeChannelDays, type ChannelDayRow } from "./game-channel-day";
+import { topStreamsPerDay as topMergedPerDay } from "./game-recent-streams";
+
+type StreamRow = ChannelDayRow;
+
+/** Rows as stored, merged into channel days the way the page's read does. */
+const topStreamsPerDay = (rows: StreamRow[], perDay: number) =>
+  topMergedPerDay(mergeChannelDays(rows), perDay);
 
 const row = (
   platform: string,
@@ -70,6 +77,28 @@ describe("topStreamsPerDay", () => {
       peakViewers: 70,
       creatorProfileId: "profile",
     });
+  });
+
+  it("adds a channel's spellings up before the cut", () => {
+    // Under either spelling alone "split" is below the day's top five.
+    const top = topStreamsPerDay(
+      [
+        ...[500, 490, 480, 470, 460].map((minutes, i) =>
+          row("twitch", "2026-11-21", `t${i}`, minutes),
+        ),
+        row("twitch", "2026-11-21", "split", 300),
+        row("twitch", "2026-11-21", "split", 250),
+      ],
+      5,
+    );
+    expect(top.map((stream) => stream.platformUserId)).toEqual([
+      "split",
+      "t0",
+      "t1",
+      "t2",
+      "t3",
+    ]);
+    expect(top[0]?.minutesWatched).toBe(550n);
   });
 
   it("drops platforms the site doesn't show", () => {

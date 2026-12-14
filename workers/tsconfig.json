@@ -3,6 +3,9 @@
     "target": "ES2022",
     "module": "ESNext",
     "moduleResolution": "bundler",
+    "paths": {
+      "@/*": ["../apps/web/src/*"]
+    },
     "esModuleInterop": true,
     "strict": false,
     "skipLibCheck": true,

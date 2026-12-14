@@ -14,6 +14,7 @@ import {
   creatorRobots,
   resolveCreatorSlug,
 } from "@/server/services/creator-visibility";
+import { serializeJsonLd } from "@/lib/json-ld";
 
 type PageProps = {
   params: Promise<{ slug: string }>;
@@ -177,11 +178,11 @@ export default async function CreatorProfilePage({ params }: PageProps) {
     <div className="noticed">
       <script
         type="application/ld+json"
-        dangerouslySetInnerHTML={{ __html: JSON.stringify(jsonLd) }}
+        dangerouslySetInnerHTML={{ __html: serializeJsonLd(jsonLd) }}
       />
       <script
         type="application/ld+json"
-        dangerouslySetInnerHTML={{ __html: JSON.stringify(breadcrumbJsonLd) }}
+        dangerouslySetInnerHTML={{ __html: serializeJsonLd(breadcrumbJsonLd) }}
       />
       <CreatorProfileLayout {...view} />
     </div>

@@ -1,13 +1,19 @@
-import { Prisma, type PrismaClient } from "@twitchmetrics/database";
+import type { PrismaClient } from "@twitchmetrics/database";
 import type { Platform } from "@twitchmetrics/database";
+import { createLogger } from "@/lib/logger";
+import {
+  GAME_CHANNEL_DAYS,
+  hoursWatched,
+  loadGameChannelDays,
+  unseenCouldRank,
+  type ChannelDay,
+} from "@/server/services/game-channel-day";
 import { loadChannelLinks } from "@/server/services/game-most-watched";
-import { internalPlatformForStreamHatchet } from "@/server/services/streamhatchet-identity";
-import { streamHatchetNamesForGame } from "@/server/services/streamhatchet/game-names";
-import { completeDayWindow } from "@/server/services/streaming-stats";
 
-export const RECENT_STREAM_DAYS = 7;
+const log = createLogger("game-recent-streams");
+
+export const RECENT_STREAM_DAYS = GAME_CHANNEL_DAYS;
 const STREAMS_PER_DAY = 5;
-const SH_PLATFORMS = ["twitch", "kick", "yt", "ytg"];
 
 export type GameStream = {
   /** The UTC day, as an ISO date. */
@@ -30,53 +36,20 @@ export type GameRecentStreams = {
   lastDay: string;
 };
 
-export type StreamRow = {
-  platform: string;
-  date: Date;
-  platformUserId: string;
-  name: string;
-  creatorProfileId: string | null;
-  minutesWatched: bigint;
-  airtimeMinutes: number;
-  peakViewers: number | null;
-};
-
-type DayStream = Omit<StreamRow, "platform"> & { platform: Platform };
-
 /**
- * The biggest streams of each day, newest day first. Stream Hatchet files
- * YouTube under two codes (yt, ytg) and a game under several spellings; one
- * channel's rows for a day are one stream day, so they add up.
+ * The biggest streams of each day, newest day first. A channel's day is
+ * already one row here (mergeChannelDays in game-channel-day.ts adds up
+ * YouTube's two codes and a game's spellings), so the cut comes after.
  */
 export function topStreamsPerDay(
-  rows: StreamRow[],
+  channelDays: ChannelDay[],
   perDay: number,
-): DayStream[] {
-  const byChannelDay = new Map<string, DayStream>();
-  for (const row of rows) {
-    const platform = internalPlatformForStreamHatchet(row.platform);
-    if (!platform) continue;
-    const key = `${row.date.toISOString()}:${platform}:${row.platformUserId}`;
-    const existing = byChannelDay.get(key);
-    if (!existing) {
-      byChannelDay.set(key, { ...row, platform });
-      continue;
-    }
-    existing.minutesWatched += row.minutesWatched;
-    existing.airtimeMinutes += row.airtimeMinutes;
-    existing.creatorProfileId ??= row.creatorProfileId;
-    if (row.peakViewers !== null) {
-      existing.peakViewers = Math.max(
-        existing.peakViewers ?? 0,
-        row.peakViewers,
-      );
-    }
-  }
-
-  const byDay = new Map<number, DayStream[]>();
-  for (const stream of byChannelDay.values()) {
+): ChannelDay[] {
+  const byDay = new Map<number, ChannelDay[]>();
+  for (const stream of channelDays) {
     const day = stream.date.getTime();
-    byDay.set(day, [...(byDay.get(day) ?? []), stream]);
+    if (!byDay.has(day)) byDay.set(day, []);
+    byDay.get(day)!.push(stream);
   }
   return [...byDay.entries()]
     .sort(([left], [right]) => right - left)
@@ -98,61 +71,41 @@ export async function getGameRecentStreams(
   game: { id: string },
   lastCompleteDay: Date,
 ): Promise<GameRecentStreams> {
-  const window = completeDayWindow(RECENT_STREAM_DAYS, lastCompleteDay);
-  const days = {
-    firstDay: window.start.toISOString().slice(0, 10),
-    lastDay: window.lastDay.toISOString().slice(0, 10),
-  };
+  const { channelDays, unseen, firstDay, lastDay } = await loadGameChannelDays(
+    prisma,
+    game.id,
+    lastCompleteDay,
+  );
 
-  const names = await streamHatchetNamesForGame(prisma, game.id, window.start);
-  const reads = SH_PLATFORMS.flatMap((platform) =>
-    (platform === "yt" || platform === "ytg" ? names.youtube : names.all).map(
-      (name) => ({ platform, name }),
+  const top = topStreamsPerDay(channelDays, STREAMS_PER_DAY);
+  const unprovenDays = [
+    ...new Set(unseen.map((ceiling) => ceiling.date.getTime())),
+  ].filter((day) =>
+    unseenCouldRank(
+      unseen.filter((ceiling) => ceiling.date.getTime() === day),
+      top.filter((stream) => stream.date.getTime() === day),
+      STREAMS_PER_DAY,
     ),
   );
-  if (reads.length === 0) return { streams: [], ...days };
-
-  // One short index read per (platform, name) and day: the index is sorted
-  // by minutes watched within each.
-  const rows = await prisma.$queryRaw<StreamRow[]>(Prisma.sql`
-    SELECT
-      t.platform,
-      t.date,
-      t."platformUserId",
-      coalesce(t."platformDisplayName", t."platformUsername") AS name,
-      t."creatorProfileId",
-      t."minutesWatched",
-      t."airtimeMinutes",
-      t."peakViewers"
-    FROM unnest(
-      ${reads.map((read) => read.platform)}::text[],
-      ${reads.map((read) => read.name)}::text[]
-    ) AS r(platform, name)
-    CROSS JOIN generate_series(
-      ${window.start}::date,
-      ${window.lastDay}::date,
-      interval '1 day'
-    ) AS d(day)
-    CROSS JOIN LATERAL (
-      SELECT platform, date, "platformUserId", "platformUsername",
-        "platformDisplayName", "creatorProfileId", "minutesWatched",
-        "airtimeMinutes", "peakViewers"
-      FROM "ChannelGameDailyRollup"
-      WHERE platform = r.platform
-        AND date = d.day::date
-        AND "gameName" = r.name
-      ORDER BY "minutesWatched" DESC
-      LIMIT ${STREAMS_PER_DAY}
-    ) AS t`);
-
-  const top = topStreamsPerDay(rows, STREAMS_PER_DAY);
+  if (unprovenDays.length > 0) {
+    log.warn(
+      {
+        gameId: game.id,
+        days: unprovenDays.map((day) =>
+          new Date(day).toISOString().slice(0, 10),
+        ),
+      },
+      "Recent streams: a channel outside the rows read could rank",
+    );
+  }
   const links = await loadChannelLinks(
     prisma,
     top.flatMap((stream) => stream.creatorProfileId ?? []),
   );
 
   return {
-    ...days,
+    firstDay,
+    lastDay,
     streams: top.map((stream) => {
       const link = stream.creatorProfileId
         ? links.get(stream.creatorProfileId)
@@ -177,7 +130,7 @@ export async function getGameRecentStreams(
           stream.peakViewers !== null && stream.peakViewers >= averageViewers
             ? stream.peakViewers
             : null,
-        hoursWatched: Math.round(minutesWatched / 60),
+        hoursWatched: hoursWatched(stream.minutesWatched),
       };
     }),
   };

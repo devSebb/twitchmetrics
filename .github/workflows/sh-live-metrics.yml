@@ -78,6 +78,23 @@ jobs:
         if: ${{ !inputs.dry_run }}
         run: npx tsx workers/build-rankings.ts --write
 
+      # Report new top-300 titles before parity checks. Keep this read-only
+      # until catalog writes have been reviewed and explicitly enabled.
+      - name: Check Stream Hatchet game catalog
+        if: ${{ success() && !inputs.dry_run }}
+        timeout-minutes: 12
+        env:
+          TWITCH_CLIENT_ID: ${{ secrets.TWITCH_CLIENT_ID }}
+          TWITCH_CLIENT_SECRET: ${{ secrets.TWITCH_CLIENT_SECRET }}
+          TWITCH_RATE_PRIORITY: sweep
+          AUTO_CREATE: ${{ vars.SH_AUTO_CREATE_GAME_PAGES }}
+        run: |
+          if [ "$AUTO_CREATE" = "true" ]; then
+            npx tsx workers/create-sh-game-pages.ts --write
+          else
+            npx tsx workers/create-sh-game-pages.ts
+          fi
+
       # What the site shows against Stream Hatchet's own data, for every listed
       # creator: Twitch counts vs the daily file, header totals, "Last
       # streamed", split contacts, missing game pages, file freshness
@@ -87,3 +104,9 @@ jobs:
       - name: Site parity check
         if: ${{ !inputs.dry_run && !cancelled() }}
         run: npx tsx workers/check-site-parity.ts
+
+      # Run even if the catalog has gaps. These checks never write to the DB.
+      - name: Check public metric consistency
+        if: ${{ !inputs.dry_run && !cancelled() }}
+        timeout-minutes: 7
+        run: pnpm exec tsx --tsconfig apps/web/tsconfig.json workers/check-public-metrics.ts

@@ -1,5 +1,14 @@
 import type { Platform, PrismaClient } from "@twitchmetrics/database";
+import {
+  channelKey,
+  loadChannelEligibility,
+} from "./creator-channel-eligibility";
 import { isWeakFollowerSource } from "./follower-sources";
+import {
+  swapEvidence,
+  type FirstFileReading,
+  type StoredPoint,
+} from "./follower-swap-evidence";
 
 /**
  * Follower Growth chart: one point per UTC day for a creator on one platform.
@@ -23,6 +32,22 @@ import { isWeakFollowerSource } from "./follower-sources";
  *   the whole window without false jumps.
  * - The last point is today's count as the header shows it, when that count
  *   is at least as new as the newest reading.
+ *
+ * Since 2026-12-14, where Stream Hatchet's contact says which channels are
+ * the creator's (creator-channel-eligibility.ts; nothing changes without it):
+ * - A merged duplicate's channel that is not the contact's is left out:
+ *   another contact's, one live outside the contact, or one the contact's
+ *   follower total leaves no room for. IShowSpeed's chart added Kassan247's
+ *   copy to the main channel (12,035,167 on 08-30, 6,113,518 the day after,
+ *   when that copy's own file day said 53), and Asmongold's the retired
+ *   @asmongold (3.5M) to the 2.8M of zackrawrr and asmongold247.
+ * - Stored points are per profile, not per channel. Before the first
+ *   channel-level reading, leave out only points with reciprocal evidence
+ *   of a swap on multiple days (follower-swap-evidence.ts). This keeps
+ *   IShowSpeed's valid August 17–20 snapshots, before the file begins.
+ * - Where a reading was left out by either rule, the line starts on the day
+ *   of the first reading kept: no count is held back over days whose
+ *   readings were set aside.
  */
 
 /** Platform codes in Stream Hatchet's daily channel file that carry followers. */
@@ -193,6 +218,7 @@ type ChannelAccount = {
   platform: Platform;
   platformUserId: string;
   followerCount: bigint | null;
+  otherChannelsFollowerCount: bigint | null;
   lastSyncedAt: Date | null;
 };
 
@@ -217,6 +243,7 @@ function loadChannels(
       platform: true,
       platformUserId: true,
       followerCount: true,
+      otherChannelsFollowerCount: true,
       lastSyncedAt: true,
     },
   });
@@ -226,6 +253,10 @@ function loadChannels(
  * Every follower reading of these channels (all on `platform`) from `fromMs`
  * (a UTC midnight; null = all history) to `toDay`: the daily file's and the
  * stored points.
+ *
+ * `excluded` are the channels left out of the chart and `headerChannel` the
+ * profile's own. We use the first file reading of each channel as a
+ * reference for detecting swaps, never as a chart point before `fromMs`.
  */
 async function loadReadings(
   prisma: PrismaClient,
@@ -233,11 +264,14 @@ async function loadReadings(
   accounts: ChannelAccount[],
   fromMs: number | null,
   toDay: number,
-): Promise<FollowerReading[]> {
+  excluded: ReadonlySet<string> = new Set(),
+  headerChannel: string | null = null,
+): Promise<{ readings: FollowerReading[]; discarded: boolean }> {
   const channelOfProfile = new Map(
     accounts.map((a) => [a.creatorProfileId, a.platformUserId]),
   );
   const filePlatform = FILE_PLATFORM[platform];
+  const fileFrom = Math.max(FILE_FIRST_DAY, fromMs ?? 0);
   const [snapshots, fileRows] = await Promise.all([
     prisma.metricSnapshot.findMany({
       where: {
@@ -262,7 +296,12 @@ async function loadReadings(
             platformUserId: { in: accounts.map((a) => a.platformUserId) },
             followers: { not: null },
             date: {
-              in: daysBetween(Math.max(FILE_FIRST_DAY, fromMs ?? 0), toDay),
+              in: daysBetween(
+                excluded.size > 0 && headerChannel !== null
+                  ? FILE_FIRST_DAY
+                  : fileFrom,
+                toDay,
+              ),
             },
           },
           select: { platformUserId: true, date: true, followers: true },
@@ -270,10 +309,26 @@ async function loadReadings(
       : Promise.resolve([]),
   ]);
 
+  let discarded = false;
+  const firstFile = new Map<string, FirstFileReading>();
+  const excludedPoints = new Map<string, StoredPoint[]>();
+  function addExcluded(channel: string, point: StoredPoint) {
+    const points = excludedPoints.get(channel) ?? [];
+    points.push(point);
+    excludedPoints.set(channel, points);
+  }
   const readings: FollowerReading[] = [];
   for (const s of snapshots) {
     const channel = channelOfProfile.get(s.creatorProfileId);
     if (!channel || s.followerCount == null) continue;
+    if (excluded.has(channel)) {
+      addExcluded(channel, {
+        at: s.snapshotAt.getTime(),
+        count: Number(s.followerCount),
+      });
+      discarded = true;
+      continue;
+    }
     const metrics = s.extendedMetrics as Record<string, unknown> | null;
     const source = metrics?.SOURCE ?? metrics?.source;
     readings.push({
@@ -285,16 +340,88 @@ async function loadReadings(
   }
   for (const row of fileRows) {
     if (row.followers == null) continue;
+    const day = row.date.getTime();
+    if (
+      excluded.size &&
+      day < (firstFile.get(row.platformUserId)?.day ?? Infinity)
+    ) {
+      firstFile.set(row.platformUserId, { day, count: Number(row.followers) });
+    }
+    if (excluded.has(row.platformUserId)) {
+      if (day >= fileFrom) discarded = true;
+      continue;
+    }
+    if (day < fileFrom) continue;
     readings.push({
       channel: row.platformUserId,
       // The day's reading, placed at its end: a stored point later that day
       // is no newer.
-      at: row.date.getTime() + DAY_MS - 1,
+      at: day + DAY_MS - 1,
       count: Number(row.followers),
       kind: "file",
     });
   }
-  return readings;
+
+  const headerFirstFile = headerChannel && firstFile.get(headerChannel);
+  if (!headerFirstFile) return { readings, discarded };
+  const header = readings.filter(
+    (r) => r.channel === headerChannel && r.at < headerFirstFile.day,
+  );
+  if (!header.length) return { readings, discarded };
+
+  // A shorter chart must not change the verdict on the same stored point.
+  // Only fetch older evidence when a pre-file point could actually be shown
+  // or used as a seed. Older points must not become seeds themselves.
+  if (fromMs !== null) {
+    const candidates = new Set(
+      [...excluded].filter((channel) => firstFile.has(channel)),
+    );
+    if (!candidates.size) return { readings, discarded };
+    candidates.add(headerChannel);
+    const older = await prisma.metricSnapshot.findMany({
+      where: {
+        creatorProfileId: {
+          in: accounts
+            .filter((a) => candidates.has(a.platformUserId))
+            .map((a) => a.creatorProfileId),
+        },
+        platform,
+        followerCount: { not: null },
+        snapshotAt: { lt: new Date(fromMs) },
+      },
+      select: { creatorProfileId: true, snapshotAt: true, followerCount: true },
+    });
+    for (const s of older) {
+      const channel = channelOfProfile.get(s.creatorProfileId);
+      if (!channel || s.followerCount == null) continue;
+      const point = {
+        at: s.snapshotAt.getTime(),
+        count: Number(s.followerCount),
+      };
+      if (channel === headerChannel) {
+        header.push({ ...point, channel, kind: "snapshot" });
+      } else {
+        addExcluded(channel, point);
+      }
+    }
+  }
+  // Keep the evidence separate: two unrelated stubs with one reading each
+  // must never corroborate a swap. Nothing in storage is reassigned.
+  const swapped = new Set<FollowerReading>();
+  for (const [channel, points] of excludedPoints) {
+    const evidence = swapEvidence({
+      header,
+      excluded: points,
+      headerFirstFile,
+      excludedFirstFile: firstFile.get(channel) ?? null,
+    });
+    for (const point of evidence.discard) swapped.add(point);
+  }
+  const kept = readings.filter((r) => !swapped.has(r));
+  return {
+    readings: kept,
+    discarded: discarded || kept.length < readings.length,
+  };
 }
 
 /** Follower Growth points, in the shape the chart has always read. */
@@ -306,39 +433,78 @@ export async function getFollowerGrowth(
   const endDay = dayOf(nowMs);
   const days = PERIOD_DAYS[input.period];
 
-  const accounts = await loadChannels(prisma, input.creatorProfileId, [
+  const channels = await loadChannels(prisma, input.creatorProfileId, [
     input.platform,
   ]);
-  if (accounts.length === 0) return [];
-  const readings = await loadReadings(
+  if (channels.length === 0) return [];
+  // Not authoritative (no single fresh contact, or no merged duplicate's
+  // channel here): every channel and every reading, as before.
+  const eligibility = await loadChannelEligibility(
+    prisma,
+    input.creatorProfileId,
+    channels,
+    new Date(nowMs),
+  );
+  const accounts = channels.filter(
+    (a) =>
+      !eligibility.excludedFromFollowers.has(
+        channelKey(a.platform, a.platformUserId),
+      ),
+  );
+  const kept = new Set(accounts.map((a) => a.platformUserId));
+  const header = channels.find(
+    (a) => a.creatorProfileId === input.creatorProfileId,
+  );
+  const { readings, discarded } = await loadReadings(
     prisma,
     input.platform,
-    accounts,
+    channels,
     days ? endDay - (days + SEED_LOOKBACK_DAYS) * DAY_MS : null,
     endDay,
+    new Set(
+      channels.map((a) => a.platformUserId).filter((id) => !kept.has(id)),
+    ),
+    header?.platformUserId ?? null,
   );
+  const now = accounts.map((a) => ({
+    channel: a.platformUserId,
+    count:
+      a.followerCount == null ||
+      (input.platform === "kick" && a.followerCount === 0n)
+        ? null
+        : Number(a.followerCount),
+    syncedAt: a.lastSyncedAt?.getTime() ?? null,
+  }));
 
   const firstReading = readings.reduce(
     (min, r) => Math.min(min, r.at),
     Number.POSITIVE_INFINITY,
   );
-  const startDay = days
+  let startDay = days
     ? endDay - (days - 1) * DAY_MS
     : Number.isFinite(firstReading)
       ? dayOf(firstReading)
       : endDay;
+  if (discarded) {
+    // Readings were set aside: the line starts with the first one kept
+    // (today's count where there is none), not held back over their days.
+    const firstKept = Number.isFinite(firstReading)
+      ? firstReading
+      : now.reduce(
+          (min, channel) =>
+            channel.count == null || channel.syncedAt == null
+              ? min
+              : Math.min(min, channel.syncedAt, nowMs),
+          Number.POSITIVE_INFINITY,
+        );
+    if (Number.isFinite(firstKept)) {
+      startDay = Math.max(startDay, dayOf(firstKept));
+    }
+  }
 
   const series = buildDailyFollowerSeries({
     readings,
-    now: accounts.map((a) => ({
-      channel: a.platformUserId,
-      count:
-        a.followerCount == null ||
-        (input.platform === "kick" && a.followerCount === 0n)
-          ? null
-          : Number(a.followerCount),
-      syncedAt: a.lastSyncedAt?.getTime() ?? null,
-    })),
+    now,
     startDay,
     endDay,
   });

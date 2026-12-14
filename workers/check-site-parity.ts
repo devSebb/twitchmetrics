@@ -14,19 +14,31 @@
  * the change since the previous night, and a `fail` check that rose by more
  * than half also turns the run red.
  *
- * Read-only apart from that one IngestionRun row. Exits 1 on a failure, so
- * the workflow goes red and GitHub emails. The report goes to stdout and to
- * the GitHub job summary.
+ * Read-only apart from that one IngestionRun row, which --dry-run leaves
+ * out. Exits 1 on a failure, so the workflow goes red and GitHub emails. The
+ * report goes to stdout and to the GitHub job summary.
  *
- * Usage: npx tsx --env-file=apps/web/.env.local workers/check-site-parity.ts
+ * Usage:
+ *   npx tsx --env-file=apps/web/.env.local workers/check-site-parity.ts
+ *   npx tsx --env-file=apps/web/.env.local workers/check-site-parity.ts --dry-run
  */
 import { appendFileSync } from "node:fs";
 import { Prisma, PrismaClient } from "@prisma/client";
 import {
-  STREAMHATCHET_GAME_NAME_OVERRIDES,
-  YOUTUBE_VIDEO_CATEGORIES,
-} from "../apps/web/src/server/services/streamhatchet/game-names";
+  type CatalogGameDays,
+  catalogGameDays,
+  displayHours,
+  findGameGaps,
+  loadDataDay,
+  loadTopGames,
+  parseParityArgs,
+  safeCell,
+  safeErrorMessage,
+  TOP_GAMES_LIMIT,
+} from "../apps/web/src/server/services/streamhatchet/game-discovery";
+import { STREAMHATCHET_GAME_NAME_OVERRIDES } from "../apps/web/src/server/services/streamhatchet/game-names";
 
+const { dryRun: DRY_RUN } = parseParityArgs(process.argv.slice(2));
 const DAY_MS = 24 * 60 * 60 * 1000;
 const JOB_TYPE = "site-parity-check";
 /** A `fail` check that grows by more than this share since the last run fails. */
@@ -47,8 +59,13 @@ const SPLIT_CONTACTS_JOB = "split-contacts-merge";
  * profiles. Slack for that.
  */
 const SPLIT_CONTACTS_LIMIT = 150;
+/** Missing game pages named in the report; the rest are counted. */
+const GAPS_LISTED = 10;
 
 const prisma = new PrismaClient();
+
+/** Values that must never reach the report, for safeErrorMessage. */
+const secrets = () => [process.env.DATABASE_URL, process.env.DIRECT_URL];
 
 type Check = {
   key: string;
@@ -68,15 +85,22 @@ type Ctx = {
   last7: string[];
   last14: string[];
   last30: string[];
+  /**
+   * The 30 days of the game ranking, ending on the latest day both the game
+   * file and the daily channel file hold: the window create-sh-game-pages
+   * ranks, so the two name the same games. Not ok when the two files share
+   * no recent day or the read of it failed: the game check then fails, and
+   * never falls back on the channel day.
+   */
+  gameDays: CatalogGameDays;
+  /** Lines a check adds for the report when it fails, by check key. */
+  details: Map<string, string[]>;
 };
 
 const count = async (sql: Prisma.Sql): Promise<number> => {
   const rows = await prisma.$queryRaw<{ n: bigint | number }[]>(sql);
   return Number(rows[0]?.n ?? 0);
 };
-
-const normalize = (value: string) =>
-  value.normalize("NFKC").trim().replace(/\s+/g, " ").toLowerCase();
 
 const CHECKS: Check[] = [
   {
@@ -237,7 +261,9 @@ const CHECKS: Check[] = [
       const left = (run.metadata as { remainingListedContacts?: number })
         ?.remainingListedContacts;
       if (typeof left !== "number") {
-        throw new Error(`${SPLIT_CONTACTS_JOB} run has no remainingListedContacts`);
+        throw new Error(
+          `${SPLIT_CONTACTS_JOB} run has no remainingListedContacts`,
+        );
       }
       return left;
     },
@@ -246,27 +272,50 @@ const CHECKS: Check[] = [
     key: "game_pages_missing",
     title: "Stream Hatchet top-300 games (30 days) with no game page",
     kind: "fail",
-    limit: 5,
-    fix: "workers/create-sh-game-pages.ts --write (dry run first).",
-    run: async ({ last30 }) => {
-      const top = await prisma.$queryRaw<{ gameName: string }[]>`
-        SELECT "gameName" FROM "ShGameDaily"
-        WHERE date = ANY(${last30}::date[]) AND "gameName" <> ''
-        GROUP BY "gameName" ORDER BY sum("minutesWatched") DESC LIMIT 300`;
+    limit: 0,
+    fix: "workers/create-sh-game-pages.ts --write (dry run first). The games named below are from Stream Hatchet's top 300 by minutes watched over the window.",
+    // Until 2026-12-14 this counted the games without naming them, ranked
+    // another window than create-sh-game-pages, and took an override for a
+    // page even when its slug was not in the catalog.
+    run: async ({ gameDays: catalogDays, details }) => {
+      if (catalogDays.ok === false) throw new Error(catalogDays.reason);
+      const gameDays = catalogDays.days;
+      const top = await loadTopGames(prisma, gameDays, TOP_GAMES_LIMIT);
+      if (top.length === 0) {
+        throw new Error(
+          `no Stream Hatchet game rows from ${gameDays[gameDays.length - 1]} to ${gameDays[0]}`,
+        );
+      }
       const [games, mappings] = await Promise.all([
-        prisma.game.findMany({ select: { name: true } }),
+        prisma.game.findMany({ select: { id: true, name: true, slug: true } }),
         prisma.platformGameMapping.findMany({
           where: { source: "streamhatchet_discovery" },
-          select: { platformGameName: true },
+          select: { gameId: true, platformGameName: true },
         }),
       ]);
-      const known = new Set([
-        ...games.map((g) => normalize(g.name)),
-        ...mappings.map((m) => normalize(m.platformGameName)),
-        ...Object.keys(STREAMHATCHET_GAME_NAME_OVERRIDES).map(normalize),
-        ...[...YOUTUBE_VIDEO_CATEGORIES].map(normalize),
+      const { gaps, unresolvedOverrides } = findGameGaps({
+        top,
+        games,
+        mappings,
+        overrides: STREAMHATCHET_GAME_NAME_OVERRIDES,
+      });
+      details.set("game_pages_missing", [
+        `Window ${gameDays[gameDays.length - 1]} to ${gameDays[0]}, Stream Hatchet's top ${TOP_GAMES_LIMIT} by minutes watched.`,
+        ...gaps
+          .slice(0, GAPS_LISTED)
+          .map(
+            (gap) =>
+              `Rank ${gap.rank}: ${safeCell(gap.gameName)}, ${displayHours(gap.minutes).toLocaleString("en-US")} hours watched`,
+          ),
+        ...(gaps.length > GAPS_LISTED
+          ? [`and ${gaps.length - GAPS_LISTED} more`]
+          : []),
+        ...unresolvedOverrides.map(
+          (override) =>
+            `Override whose slug is not in the catalog (its name stays a gap): ${safeCell(override.name)} -> ${safeCell(override.slug)}`,
+        ),
       ]);
-      return top.filter((g) => !known.has(normalize(g.gameName))).length;
+      return gaps.length;
     },
   },
   {
@@ -349,11 +398,24 @@ async function main() {
     Array.from({ length: n }, (_, i) =>
       new Date(newestDay.getTime() - i * DAY_MS).toISOString().slice(0, 10),
     );
+  // A failed read of the data day fails the game check, which reports it,
+  // and no other: none of the others needs that day.
+  let gameDays: CatalogGameDays;
+  try {
+    gameDays = catalogGameDays(await loadDataDay(prisma));
+  } catch (error) {
+    gameDays = {
+      ok: false,
+      reason: `data day read failed (${safeErrorMessage(error, secrets())})`,
+    };
+  }
   const ctx: Ctx = {
     newestDay,
     last7: daysBack(7),
     last14: daysBack(14),
     last30: daysBack(30),
+    gameDays,
+    details: new Map(),
   };
 
   const previous = await prisma.ingestionRun.findFirst({
@@ -368,13 +430,14 @@ async function main() {
   const counts: Record<string, number> = {};
   const lines: string[] = [];
   const failures: string[] = [];
+  const detailSections: string[] = [];
   for (const check of CHECKS) {
     let value: number;
     try {
       value = await check.run(ctx);
     } catch (error) {
       failures.push(
-        `${check.title}: query failed (${String(error).slice(0, 200)})`,
+        `${check.title}: query failed (${safeErrorMessage(error, secrets())})`,
       );
       lines.push(`- ERROR ${check.title}`);
       continue;
@@ -397,6 +460,12 @@ async function main() {
         failures.push(
           `${check.title}: ${value}${overLimit ? ` over the limit ${check.limit}` : ` up from ${prior}`}. ${check.fix}`,
         );
+        const detail = ctx.details.get(check.key);
+        if (detail?.length) {
+          detailSections.push(
+            `### ${check.title}\n${detail.map((d) => `- ${d}`).join("\n")}`,
+          );
+        }
       }
     } else {
       verdict = "watch";
@@ -412,36 +481,43 @@ async function main() {
     failures.length === 0
       ? "All checks within their limits."
       : `### ${failures.length} failing\n${failures.map((f) => `- ${f}`).join("\n")}`,
+    ...detailSections.flatMap((section) => ["", section]),
   ].join("\n");
   console.log(report);
   if (process.env.GITHUB_STEP_SUMMARY) {
     appendFileSync(process.env.GITHUB_STEP_SUMMARY, `${report}\n`);
   }
 
-  await prisma.ingestionRun.create({
-    data: {
-      domain: "parity",
-      scope: "site",
-      jobType: JOB_TYPE,
-      status: failures.length === 0 ? "success" : "failed",
-      startedAt,
-      finishedAt: new Date(),
-      recordsScanned: CHECKS.length,
-      recordsFailed: failures.length,
-      errorSummary: failures.length ? failures.join("\n").slice(0, 2000) : null,
-      metadata: {
-        dataDay: newestDay.toISOString().slice(0, 10),
-        counts,
-        previousRunAt: previous?.startedAt?.toISOString() ?? null,
+  if (!DRY_RUN) {
+    await prisma.ingestionRun.create({
+      data: {
+        domain: "parity",
+        scope: "site",
+        jobType: JOB_TYPE,
+        status: failures.length === 0 ? "success" : "failed",
+        startedAt,
+        finishedAt: new Date(),
+        recordsScanned: CHECKS.length,
+        recordsFailed: failures.length,
+        errorSummary: failures.length
+          ? failures.join("\n").slice(0, 2000)
+          : null,
+        metadata: {
+          dataDay: newestDay.toISOString().slice(0, 10),
+          counts,
+          previousRunAt: previous?.startedAt?.toISOString() ?? null,
+        },
       },
-    },
-  });
+    });
+  }
   if (failures.length > 0) process.exitCode = 1;
 }
 
 main()
   .catch((error) => {
-    console.error(error);
+    console.error(
+      `[check-site-parity] failed: ${safeErrorMessage(error, secrets())}`,
+    );
     process.exitCode = 1;
   })
-  .finally(() => prisma.$disconnect());
+  .finally(() => prisma.$disconnect().catch(() => undefined));

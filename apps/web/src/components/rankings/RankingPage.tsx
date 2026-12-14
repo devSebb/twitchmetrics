@@ -12,6 +12,7 @@ import {
   rankingDay,
   windowStart,
 } from "@/lib/rankings";
+import { serializeJsonLd } from "@/lib/json-ld";
 
 /**
  * The one template every ranking page is built from (creators, a game's
@@ -37,7 +38,7 @@ function JsonLd({ data }: { data: object }) {
   return (
     <script
       type="application/ld+json"
-      dangerouslySetInnerHTML={{ __html: JSON.stringify(data) }}
+      dangerouslySetInnerHTML={{ __html: serializeJsonLd(data) }}
     />
   );
 }

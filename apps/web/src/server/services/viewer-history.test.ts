@@ -1,5 +1,30 @@
 import { describe, expect, it, vi } from "vitest";
 import type { PrismaClient } from "@twitchmetrics/database";
+
+// Quiet: the first block's fake accounts carry no profile id and its client
+// has no contact tables, so there the contact lookup fails, warns and every
+// channel is kept, as before the change.
+vi.mock("@/lib/logger", () => ({
+  createLogger: () => ({
+    warn: vi.fn(),
+    info: vi.fn(),
+    error: vi.fn(),
+    debug: vi.fn(),
+  }),
+}));
+
+import {
+  ASMONGOLD,
+  CAEDREL,
+  ISHOWSPEED,
+  LOFIGIRL,
+  MAIN_PROFILE,
+  creatorRow,
+  fakeDb,
+  freshTableDay,
+  staleTableDay,
+  type FakeDbData,
+} from "./creator-channel-eligibility.fixtures";
 import { getViewerHistory } from "./viewer-history";
 
 type Rollup = {
@@ -257,6 +282,175 @@ describe("getViewerHistory", () => {
       ["2026-10-12", 700, 800],
       ["2026-10-13", 900, 1500],
       ["2026-10-14", 1100, 2400],
+    ]);
+  });
+});
+
+describe("getViewerHistory and the creator's contact", () => {
+  const DAY_MS = 24 * 60 * 60 * 1000;
+  const now = new Date();
+  const daysAgo = (n: number) =>
+    new Date(Math.floor(now.getTime() / DAY_MS) * DAY_MS - n * DAY_MS);
+  const viewerDay = (
+    platformUserId: string,
+    date: Date,
+    averageViewers: number,
+    peakViewers: number,
+    primaryGameName: string,
+  ) => ({
+    platform: "twitch",
+    platformUserId,
+    date,
+    averageViewers,
+    peakViewers,
+    primaryGameName,
+  });
+
+  /**
+   * IShowSpeed, QA 2026-12-13: Kassan247's "Always On" at 1 viewer on the
+   * chart, on days the main channel was off.
+   */
+  const speedViewers = {
+    channelDailyRollup: [
+      viewerDay("ishowspeed", daysAgo(3), 40_000, 90_000, "IRL"),
+      viewerDay("kassan247", daysAgo(2), 1, 1, "Always On"),
+    ],
+    shChannelDaily: [
+      viewerDay("ishowspeed", daysAgo(5), 35_000, 70_000, "IRL"),
+      viewerDay("kassan247", daysAgo(4), 1, 2, "Always On"),
+    ],
+  };
+
+  async function history(data: FakeDbData) {
+    const { db, client } = fakeDb(data);
+    const rollupRead = vi.spyOn(db.channelDailyRollup, "findMany");
+    const fileRead = vi.spyOn(db.shChannelDaily, "findMany");
+    const result = await getViewerHistory(client, {
+      ...input,
+      creatorProfileId: MAIN_PROFILE,
+    });
+    return {
+      points: result.points.map((p) => [p.date, p.viewers, p.peak, p.game]),
+      rollupChannels: rollupRead.mock.calls[0]?.[0]?.where?.OR,
+      // The last read of the daily file: the contact lookup's comes first.
+      fileChannels: fileRead.mock.calls.at(-1)?.[0]?.where?.OR,
+    };
+  }
+
+  it("IShowSpeed repro: Kassan247 (live, not under the contact) is not in the channels read, ishowspeed stays", async () => {
+    expect(
+      await history({
+        ...ISHOWSPEED,
+        ...speedViewers,
+        tableDay: freshTableDay(now),
+      }),
+    ).toEqual({
+      points: [
+        [daysAgo(5).toISOString(), 35_000, 70_000, "IRL"],
+        [daysAgo(3).toISOString(), 40_000, 90_000, "IRL"],
+      ],
+      rollupChannels: [
+        { platform: "twitch", OR: [{ platformUserId: "ishowspeed" }] },
+      ],
+      fileChannels: [{ platform: "twitch", platformUserId: "ishowspeed" }],
+    });
+  });
+
+  it.each([
+    ["the file is stale", { tableDay: staleTableDay(now) }],
+    ["the file was never imported", { tableDay: null }],
+    [
+      "the profile has no creator row",
+      { tableDay: freshTableDay(now), creatorRows: [] },
+    ],
+    [
+      "the profile has two contacts on the day",
+      {
+        tableDay: freshTableDay(now),
+        creatorRows: [creatorRow(7001n), creatorRow(7009n)],
+      },
+    ],
+  ])(
+    "not authoritative (%s): every channel is read, as before the change",
+    async (_case, contact) => {
+      expect(
+        await history({ ...ISHOWSPEED, ...speedViewers, ...contact }),
+      ).toEqual({
+        points: [
+          [daysAgo(5).toISOString(), 35_000, 70_000, "IRL"],
+          [daysAgo(4).toISOString(), 1, 2, "Always On"],
+          [daysAgo(3).toISOString(), 40_000, 90_000, "IRL"],
+          [daysAgo(2).toISOString(), 1, 1, "Always On"],
+        ],
+        rollupChannels: [
+          { platform: "twitch", OR: [{ platformUserId: "ishowspeed" }] },
+          { platform: "twitch", OR: [{ platformUserId: "kassan247" }] },
+        ],
+        fileChannels: [
+          { platform: "twitch", platformUserId: "ishowspeed" },
+          { platform: "twitch", platformUserId: "kassan247" },
+        ],
+      });
+    },
+  );
+
+  it("header not confirmed under the contact: Kassan247 is still left out of the viewers", async () => {
+    const result = await history({
+      ...ISHOWSPEED,
+      ...speedViewers,
+      channelRows: [],
+      tableDay: freshTableDay(now),
+    });
+    expect(result.points.map((p) => p[3])).toEqual(["IRL", "IRL"]);
+    expect(result.fileChannels).toEqual([
+      { platform: "twitch", platformUserId: "ishowspeed" },
+    ]);
+  });
+
+  it("LofiGirl-shaped: the channel under another contact is not read", async () => {
+    const result = await history({
+      ...LOFIGIRL,
+      tableDay: freshTableDay(now),
+      channelDailyRollup: [
+        viewerDay("lofigirl", daysAgo(3), 300, 500, "Music"),
+        viewerDay("lofi-extra", daysAgo(2), 9_000, 12_000, "Slots"),
+      ],
+    });
+    expect(result.points.map((p) => p[3])).toEqual(["Music"]);
+    expect(result.fileChannels).toEqual([
+      { platform: "twitch", platformUserId: "lofigirl" },
+    ]);
+  });
+
+  it("Asmongold-shaped: the retired @asmongold is not live in the daily file and stays in the channels read", async () => {
+    const result = await history({
+      ...ASMONGOLD,
+      tableDay: freshTableDay(now),
+      channelDailyRollup: [
+        viewerDay("zackrawrr", daysAgo(3), 40_000, 60_000, "Just Chatting"),
+      ],
+    });
+    expect(result.points.map((p) => p[1])).toEqual([40_000]);
+    expect(result.fileChannels).toEqual([
+      { platform: "twitch", platformUserId: "zackrawrr" },
+      { platform: "twitch", platformUserId: "asmongold247" },
+      { platform: "twitch", platformUserId: "asmongold" },
+    ]);
+  });
+
+  it("Caedrel: caedrel and caedrel247 are both read", async () => {
+    const result = await history({
+      ...CAEDREL,
+      tableDay: freshTableDay(now),
+      channelDailyRollup: [
+        viewerDay("caedrel", daysAgo(3), 30_000, 60_000, "League of Legends"),
+        viewerDay("caedrel247", daysAgo(2), 900, 1_500, "League of Legends"),
+      ],
+    });
+    expect(result.points.map((p) => p[1])).toEqual([30_000, 900]);
+    expect(result.fileChannels).toEqual([
+      { platform: "twitch", platformUserId: "caedrel" },
+      { platform: "twitch", platformUserId: "caedrel247" },
     ]);
   });
 });

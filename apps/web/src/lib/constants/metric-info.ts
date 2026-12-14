@@ -53,7 +53,7 @@ export const CREATOR_STATS_INFO = {
   },
   newFollowers: {
     title: "New Followers",
-    body: "Followers gained on Twitch during the period's streams, like Stream Hatchet's New Followers (Twitch only): for each day a channel streamed, its followers at the end of the day minus those at the start, added up over every Twitch channel of the creator. Shows “—” for a creator without Twitch.",
+    body: "Net follower change on the creator’s main Twitch channel on days it streamed. We add the change from the start to the end of each UTC day. This can differ from the Follower Growth chart, which also covers days off. Shows “—” without Twitch.",
     source: "Stream Hatchet's daily Twitch channel file",
   },
 } satisfies Record<string, MetricInfo>;
@@ -73,7 +73,7 @@ export const CREATOR_HEADER_INFO = {
 export const CREATOR_WIDGET_INFO: Partial<Record<string, MetricInfo>> = {
   follower_growth: {
     title: "Follower Growth",
-    body: "Follower count over time, from each reading we've recorded. Platforms we only know through a linked handle (some Instagram, TikTok and X accounts) have a current count but no history yet.",
+    body: "Daily counts include tracked secondary channels and days off. We carry each count forward until the next reading. The header’s secondary-channel total updates separately, so it can differ from the latest chart point. Some linked accounts have no history yet.",
     source: FOLLOWER_SOURCES,
   },
   demographics: {
@@ -84,7 +84,7 @@ export const CREATOR_WIDGET_INFO: Partial<Record<string, MetricInfo>> = {
   },
   popular_games: {
     title: "Popular Games",
-    body: "Games played in the last 30 days, ranked by time streamed. Time per game comes from Stream Hatchet's per-game stream data; a stream's watch time is shared between its games in proportion to the time spent on each.",
+    body: "Games played in the last 30 complete UTC days, ranked by hours watched. Airtime shows how long the creator streamed each game, not how long viewers watched it.",
     source: `${SH_DAILY}. Creators Stream Hatchet doesn't cover: games seen in our own live readings, marked as observed.`,
   },
   viewer_count: {
@@ -141,17 +141,17 @@ export const CREATOR_LIST_INFO = {
 
 /** Where the game page's header figures and both charts come from. */
 const GAME_SERIES_SOURCE =
-  "Stream Hatchet's per-minute data for past days. Today: Stream Hatchet live data for Twitch, Kick and YouTube, hourly; when it has no reading, Twitch API and Kick API (hourly).";
+  "Stream Hatchet minute data for past days, with daily totals and peaks for quieter games. Today: hourly Stream Hatchet readings for Twitch, Kick and YouTube, or Twitch and Kick API readings when available.";
 
 export const GAME_INFO = {
   avgViewers7d: {
     title: "Avg Viewers · 7d",
-    body: "Average number of people watching the game at any moment over the last 7 days, per platform. The total adds the platforms together. A platform whose readings start partway into the 7 days says since when. A day our readings failed counts at Stream Hatchet's average for that day.",
+    body: "Average viewers while the game was live over the last 7 days. When live minutes are available, the combined average divides total minutes watched by minutes live on any platform. It can differ from the sum of the platform averages. With only periodic readings, we use that sum as an estimate.",
     source: GAME_SERIES_SOURCE,
   },
   peakViewers24h: {
     title: "Peak Viewers · 24h",
-    body: "The highest reading in the last 24 hours, per platform. Combined is the most people watching on all platforms at the same moment; it is lower than the rows added up when they peak at different times. Today's readings are an hour apart, so a shorter spike between two of them isn't caught; past days use Stream Hatchet's per-minute data.",
+    body: "The highest recorded viewer count in the last 24 hours. The combined peak measures viewers across platforms together, so it can be lower than the sum of their separate peaks. Hourly readings can miss short spikes.",
     source: GAME_SERIES_SOURCE,
   },
   liveViewers: {
@@ -171,7 +171,7 @@ export const GAME_INFO = {
   },
   viewership: {
     title: "Viewership",
-    body: "People watching the game over time, stacked by platform, so the top edge is the total. Past days come from Stream Hatchet's per-minute data; today has one reading an hour, so a spike shorter than that can fall between two readings. The average and peak above the chart use the same readings as the header. Click a platform in the legend to hide it. A platform appears from its first reading; the note under the chart says when. Days our readings failed are drawn faded at Stream Hatchet's average for the day; the peak leaves them out.",
+    body: "The top edge shows viewers across all visible platforms. Click the legend to hide a platform. The summary uses the selected period. A recorded peak can exceed the chart’s half-hour averages. Faded periods show daily averages where readings are missing; those estimates do not count as peaks.",
     source: GAME_SERIES_SOURCE,
   },
   channelActivity: {
@@ -181,12 +181,12 @@ export const GAME_INFO = {
   },
   mostWatched: {
     title: "Most Watched Channels",
-    body: "Channels with the most hours watched on this game over the last 7 days with complete data (UTC), across Twitch, Kick and YouTube. A stream that played several games is split by the time spent on each, from Stream Hatchet's per-game data; its watch time is shared in the same proportions.",
+    body: "Tracked channels ranked by hours watched on this game over the last 7 complete days (UTC), across Twitch, Kick and YouTube. Only watch time attributed to this game counts.",
     source: SH_DAILY,
   },
   recentStreams: {
     title: "Recent Streams",
-    body: "The five most watched streams of the game on each of the last 7 days with complete data (UTC), across Twitch, Kick and YouTube. A row is a channel's time on this game that day: a stream that played several games counts only its share, and one that ran past midnight shows on both days.",
+    body: "The five most watched tracked channels on this game each day for the last 7 complete days (UTC). Each row combines that channel’s streams of this game on one platform that day. A stream that crosses midnight counts on both days.",
     source: SH_DAILY,
   },
   emerging: {

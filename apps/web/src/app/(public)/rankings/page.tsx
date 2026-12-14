@@ -35,6 +35,7 @@ import {
   getCreatorRanking,
   listGameRankings,
 } from "@/server/services/rankings";
+import { serializeJsonLd } from "@/lib/json-ld";
 
 export const revalidate = 3600;
 
@@ -130,7 +131,7 @@ export default async function RankingsHubPage() {
       <script
         type="application/ld+json"
         dangerouslySetInnerHTML={{
-          __html: JSON.stringify({
+          __html: serializeJsonLd({
             "@context": "https://schema.org",
             "@type": "CollectionPage",
             name: "Streamer rankings",

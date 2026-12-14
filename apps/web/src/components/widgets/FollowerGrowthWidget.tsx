@@ -70,7 +70,7 @@ export function FollowerGrowthWidget({ profile }: FollowerGrowthWidgetProps) {
           ? []
           : [
               {
-                date: new Date(s.snapshotAt).toISOString(),
+                date: new Date(s.snapshotAt).toISOString().slice(0, 10),
                 value: s.followerCount.toString(),
               },
             ],

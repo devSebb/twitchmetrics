@@ -1,11 +1,33 @@
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { PrismaClient } from "@twitchmetrics/database";
+
+// The contact lookup's warning (creator-channel-eligibility.ts), read below.
+const warn = vi.hoisted(() => vi.fn());
+vi.mock("@/lib/logger", () => ({
+  createLogger: () => ({ warn, info: vi.fn(), error: vi.fn(), debug: vi.fn() }),
+}));
+
+import {
+  ASMONGOLD,
+  CAEDREL,
+  DORMANT_YOUTUBE_SECONDARY,
+  ISHOWSPEED,
+  LOFIGIRL,
+  MAIN_PROFILE,
+  channel,
+  creatorRow,
+  fakeDb,
+  freshTableDay,
+  staleTableDay,
+  type FakeDbData,
+} from "./creator-channel-eligibility.fixtures";
 import {
   getPopularGames,
   liveIntervalsByDayAndChannel,
   normalizePopularGameName,
   overlapFreeGameAirtime,
   removeGameAirtimeOverlap,
+  popularGamesWindowEnd,
   popularGamesWindowStart,
   rankPopularGameContributions,
   snapshotToPopularGameContribution,
@@ -158,8 +180,14 @@ describe("popular game ranking", () => {
   });
 
   it("uses one 30-day boundary for every queried source", async () => {
+    // Since 2026-12-14 the window is the last 30 complete UTC days: both
+    // ends are UTC midnights and today is not in it.
     const now = new Date("2026-07-20T12:00:00.000Z");
     const since = popularGamesWindowStart(now);
+    const until = popularGamesWindowEnd(now);
+    expect(since).toEqual(new Date("2026-06-20T00:00:00.000Z"));
+    expect(until).toEqual(new Date("2026-07-20T00:00:00.000Z"));
+    const fileFindMany = vi.fn().mockResolvedValue([]);
     const platformAccountFindMany = vi.fn().mockResolvedValue([]);
     const rollupFindMany = vi.fn().mockResolvedValue([]);
     const sessionFindMany = vi.fn().mockResolvedValue([]);
@@ -176,8 +204,8 @@ describe("popular game ranking", () => {
     const gameFindMany = vi.fn().mockResolvedValue([]);
     const prisma = {
       platformAccount: { findMany: platformAccountFindMany },
-      shChannelGameDaily: { findMany: vi.fn().mockResolvedValue([]) },
-      shChannelDaily: { findMany: vi.fn().mockResolvedValue([]) },
+      shChannelGameDaily: { findMany: fileFindMany },
+      shChannelDaily: { findMany: fileFindMany },
       channelGameDailyRollup: { findMany: rollupFindMany },
       streamSessionFact: { findMany: sessionFindMany },
       metricSnapshot: { findMany: snapshotFindMany },
@@ -191,9 +219,19 @@ describe("popular game ranking", () => {
       now,
     });
 
+    // The two daily files: the 30 days by name, 06-20 to 07-19.
+    expect(fileFindMany).toHaveBeenCalledTimes(2);
+    for (const [args] of fileFindMany.mock.calls) {
+      const days = (args.where.date.in as Date[]).map((day) =>
+        day.toISOString().slice(0, 10),
+      );
+      expect(days).toHaveLength(30);
+      expect(days[0]).toBe("2026-06-20");
+      expect(days.at(-1)).toBe("2026-07-19");
+    }
     expect(rollupFindMany).toHaveBeenCalledWith(
       expect.objectContaining({
-        where: expect.objectContaining({ date: { gte: since } }),
+        where: expect.objectContaining({ date: { gte: since, lt: until } }),
       }),
     );
     expect(sessionFindMany).toHaveBeenCalledWith(
@@ -203,13 +241,16 @@ describe("popular game ranking", () => {
         where: expect.objectContaining({
           streamBeginsAt: {
             gte: new Date(since.getTime() - 3 * 24 * 60 * 60 * 1000),
+            lt: until,
           },
         }),
       }),
     );
     expect(snapshotFindMany).toHaveBeenCalledWith(
       expect.objectContaining({
-        where: expect.objectContaining({ snapshotAt: { gte: since } }),
+        where: expect.objectContaining({
+          snapshotAt: { gte: since, lt: until },
+        }),
       }),
     );
     expect(games).toEqual([
@@ -498,5 +539,578 @@ describe("getPopularGames with Stream Hatchet's channel and game file", () => {
         measurement: "measured",
       }),
     ]);
+  });
+});
+
+describe("getPopularGames window and the creator's contact", () => {
+  beforeEach(() => warn.mockClear());
+
+  // Today is 12-14: the window is 11-14 to 12-13.
+  const NOW = new Date("2026-12-14T12:00:00.000Z");
+  const day = (iso: string) => new Date(`${iso}T00:00:00.000Z`);
+
+  /** A day of the channel and game file. A merge files a copy's rows under the profile. */
+  const gameDay = (
+    platformUserId: string,
+    date: string,
+    gameName: string,
+    airtimeMinutes: number,
+    minutesWatched: bigint,
+    platform = "twitch",
+  ) => ({
+    platform,
+    platformUserId,
+    creatorProfileId: MAIN_PROFILE,
+    date: day(date),
+    gameName,
+    airtimeMinutes,
+    minutesWatched,
+  });
+  const liveDay = (
+    platformUserId: string,
+    date: string,
+    intervals: [number, number][],
+    platform = "twitch",
+  ) => ({
+    platform,
+    platformUserId,
+    creatorProfileId: MAIN_PROFILE,
+    date: day(date),
+    intervals,
+  });
+  const rollup = (
+    platformUserId: string,
+    date: string,
+    gameName: string,
+    platform = "twitch",
+  ) => ({
+    platform,
+    platformUserId,
+    creatorProfileId: MAIN_PROFILE,
+    date: day(date),
+    gameName,
+    sessionCount: 1,
+    airtimeMinutes: 60,
+    minutesWatched: 6_000n,
+  });
+  const session = (
+    platformUserId: string,
+    beginsAt: string,
+    endsAt: string,
+    primaryGameName: string,
+    platform = "twitch",
+  ) => ({
+    platform,
+    platformUserId,
+    creatorProfileId: MAIN_PROFILE,
+    streamBeginsAt: new Date(beginsAt),
+    streamEndsAt: new Date(endsAt),
+    primaryGameName,
+    airtimeMinutes: Math.round(
+      (Date.parse(endsAt) - Date.parse(beginsAt)) / 60_000,
+    ),
+    minutesWatched: 6_000n,
+  });
+
+  /** [game, airtime minutes, average viewers] per row. */
+  async function games(data: FakeDbData) {
+    const list = await getPopularGames(fakeDb(data).client, {
+      creatorProfileId: MAIN_PROFILE,
+      limit: 12,
+      now: NOW,
+    });
+    return list.map((g) => [g.gameName, g.airtimeMinutes, g.avgViewers]);
+  }
+
+  describe("window: the last 30 complete UTC days", () => {
+    const ownChannels = [
+      channel("main-tw"),
+      channel("main-kick", { platform: "kick" }),
+      channel("UC-main", { platform: "youtube" }),
+    ];
+
+    it("a row dated today is excluded; D-30 is included; D-1 is included (file, rollups, sessions)", async () => {
+      const names = (
+        await games({
+          channels: ownChannels,
+          // Twitch from the file, Kick from the rollups, YouTube from the
+          // sessions: each platform takes its strongest source.
+          shChannelGameDaily: [
+            gameDay("main-tw", "2026-11-13", "File D-31", 60, 6_000n),
+            gameDay("main-tw", "2026-11-14", "File D-30", 60, 6_000n),
+            gameDay("main-tw", "2026-12-13", "File D-1", 60, 6_000n),
+            gameDay("main-tw", "2026-12-14", "File today", 60, 6_000n),
+          ],
+          channelGameDailyRollup: [
+            rollup("main-kick", "2026-11-13", "Rollup D-31", "kick"),
+            rollup("main-kick", "2026-11-14", "Rollup D-30", "kick"),
+            rollup("main-kick", "2026-12-13", "Rollup D-1", "kick"),
+            rollup("main-kick", "2026-12-14", "Rollup today", "kick"),
+          ],
+          streamSessionFact: [
+            session(
+              "UC-main",
+              "2026-11-13T23:00:00Z",
+              "2026-11-14T02:00:00Z",
+              "Session began D-31",
+              "yt",
+            ),
+            session(
+              "UC-main",
+              "2026-11-14T00:30:00Z",
+              "2026-11-14T02:30:00Z",
+              "Session D-30",
+              "yt",
+            ),
+            session(
+              "UC-main",
+              "2026-12-13T20:00:00Z",
+              "2026-12-13T22:00:00Z",
+              "Session D-1",
+              "yt",
+            ),
+            session(
+              "UC-main",
+              "2026-12-14T01:00:00Z",
+              "2026-12-14T03:00:00Z",
+              "Session began today",
+              "yt",
+            ),
+          ],
+        })
+      ).map(([name]) => name);
+      expect(names.sort()).toEqual([
+        "File D-1",
+        "File D-30",
+        "Rollup D-1",
+        "Rollup D-30",
+        "Session D-1",
+        "Session D-30",
+      ]);
+    });
+
+    it("a session that began yesterday and ran into today counts whole, on the day it began", async () => {
+      expect(
+        await games({
+          channels: ownChannels,
+          streamSessionFact: [
+            session(
+              "UC-main",
+              "2026-12-13T22:00:00Z",
+              "2026-12-14T03:00:00Z",
+              "Overnight",
+              "yt",
+            ),
+          ],
+        }),
+      ).toEqual([["Overnight", 300, 20]]);
+    });
+
+    it("a live reading of today is excluded; D-30 and D-1 are included (snapshots)", async () => {
+      const reading = (snapshotAt: string, game: string) => ({
+        creatorProfileId: MAIN_PROFILE,
+        platform: "twitch",
+        snapshotAt: new Date(snapshotAt),
+        extendedMetrics: {
+          IS_LIVE: true,
+          CURRENT_GAME: game,
+          LIVE_VIEWER_COUNT: 100,
+        },
+      });
+      const names = (
+        await games({
+          channels: ownChannels,
+          metricSnapshot: [
+            reading("2026-11-13T23:59:00Z", "Reading D-31"),
+            reading("2026-11-14T00:00:00Z", "Reading D-30"),
+            reading("2026-12-13T23:59:00Z", "Reading D-1"),
+            reading("2026-12-14T00:00:00Z", "Reading today"),
+          ],
+        })
+      ).map(([name]) => name);
+      expect(names.sort()).toEqual(["Reading D-1", "Reading D-30"]);
+    });
+  });
+
+  /**
+   * IShowSpeed, QA 2026-12-13: Kassan247's 13,720 minutes of "Always On" on
+   * 12-02..12-13, filed under the profile by the merge, next to the main
+   * channel's games.
+   */
+  const alwaysOn = Array.from({ length: 12 }, (_, i) => {
+    const date = `2026-12-${String(i + 2).padStart(2, "0")}`;
+    const minutes = i < 11 ? 1_144 : 1_136;
+    return {
+      game: gameDay("kassan247", date, "Always On", minutes, BigInt(minutes)),
+      live: liveDay("kassan247", date, [[0, minutes]]),
+    };
+  });
+  const speedGames = {
+    shChannelGameDaily: [
+      gameDay("ishowspeed", "2026-12-05", "IRL", 300, 30_000_000n),
+      gameDay("ishowspeed", "2026-12-09", "Just Chatting", 240, 12_000_000n),
+      ...alwaysOn.map((row) => row.game),
+    ],
+    shChannelDaily: [
+      liveDay("ishowspeed", "2026-12-05", [[600, 900]]),
+      liveDay("ishowspeed", "2026-12-09", [[600, 840]]),
+      ...alwaysOn.map((row) => row.live),
+    ],
+  };
+
+  it("IShowSpeed repro: Kassan247 (live, not under the contact) is excluded, also though its rows are filed under the profile", async () => {
+    expect(
+      await games({
+        ...ISHOWSPEED,
+        ...speedGames,
+        tableDay: freshTableDay(NOW),
+      }),
+    ).toEqual([
+      ["IRL", 300, 100_000],
+      ["Just Chatting", 240, 50_000],
+    ]);
+  });
+
+  it("IShowSpeed repro: Kassan247's rollups and sessions are excluded too", async () => {
+    expect(
+      await games({
+        ...ISHOWSPEED,
+        tableDay: freshTableDay(NOW),
+        channelGameDailyRollup: [
+          rollup("ishowspeed", "2026-12-05", "IRL"),
+          rollup("kassan247", "2026-12-05", "Always On"),
+        ],
+      }),
+    ).toEqual([["IRL", 60, 100]]);
+    expect(
+      await games({
+        ...ISHOWSPEED,
+        tableDay: freshTableDay(NOW),
+        streamSessionFact: [
+          session(
+            "ishowspeed",
+            "2026-12-05T10:00:00Z",
+            "2026-12-05T11:00:00Z",
+            "IRL",
+          ),
+          session(
+            "kassan247",
+            "2026-12-05T00:00:00Z",
+            "2026-12-05T19:00:00Z",
+            "Always On",
+          ),
+        ],
+      }),
+    ).toEqual([["IRL", 60, 100]]);
+  });
+
+  it.each([
+    ["the file is stale", { tableDay: staleTableDay(NOW) }],
+    ["the file was never imported", { tableDay: null }],
+    [
+      "the profile has no creator row",
+      { tableDay: freshTableDay(NOW), creatorRows: [] },
+    ],
+    [
+      "the profile has two contacts on the day",
+      {
+        tableDay: freshTableDay(NOW),
+        creatorRows: [creatorRow(7001n), creatorRow(7009n)],
+      },
+    ],
+  ])(
+    "not authoritative (%s): the list is what it was before the change",
+    async (_case, contact) => {
+      const list = await getPopularGames(
+        fakeDb({ ...ISHOWSPEED, ...speedGames, ...contact }).client,
+        { creatorProfileId: MAIN_PROFILE, limit: 12, now: NOW },
+      );
+      // Recorded by running the code before 2026-12-14 (commit 6968153) on
+      // these rows, all of which are inside the old window and the new one.
+      const row = {
+        streamCount: 0,
+        observationCount: 0,
+        measurement: "measured",
+        slug: null,
+        coverImageUrl: null,
+        platforms: ["twitch"],
+      };
+      expect(list).toEqual([
+        { ...row, gameName: "IRL", airtimeMinutes: 300, avgViewers: 100_000 },
+        {
+          ...row,
+          gameName: "Just Chatting",
+          airtimeMinutes: 240,
+          avgViewers: 50_000,
+        },
+        {
+          ...row,
+          gameName: "Always On",
+          airtimeMinutes: 13_720,
+          avgViewers: 1,
+        },
+      ]);
+    },
+  );
+
+  it("Caedrel: caedrel and caedrel247 both count", async () => {
+    expect(
+      await games({
+        ...CAEDREL,
+        tableDay: freshTableDay(NOW),
+        shChannelGameDaily: [
+          gameDay(
+            "caedrel",
+            "2026-12-10",
+            "League of Legends",
+            300,
+            9_000_000n,
+          ),
+          gameDay(
+            "caedrel247",
+            "2026-12-10",
+            "League of Legends",
+            1_440,
+            1_440_000n,
+          ),
+        ],
+        shChannelDaily: [
+          liveDay("caedrel", "2026-12-10", [[600, 900]]),
+          liveDay("caedrel247", "2026-12-10", [[0, 1_440]]),
+        ],
+      }),
+      // The 24/7 channel's day with the live one inside it, counted once;
+      // the watch time of both.
+    ).toEqual([["League of Legends", 1_440, 7_250]]);
+  });
+
+  it("Caedrel: caedrel247's day in the channel and game file, filed under its merged copy, is counted (with the main channel present)", async () => {
+    // A merge moves a copy's streams and rollups to the profile, not its
+    // days in the daily files: they are found by the channel.
+    const underCopy = <T extends object>(row: T) => ({
+      ...row,
+      creatorProfileId: "copy-caedrel247",
+    });
+    const data: FakeDbData = {
+      ...CAEDREL,
+      shChannelGameDaily: [
+        gameDay("caedrel", "2026-12-10", "League of Legends", 300, 9_000_000n),
+        underCopy(
+          gameDay(
+            "caedrel247",
+            "2026-12-10",
+            "League of Legends",
+            1_440,
+            1_440_000n,
+          ),
+        ),
+      ],
+      shChannelDaily: [
+        liveDay("caedrel", "2026-12-10", [[600, 900]]),
+        underCopy(liveDay("caedrel247", "2026-12-10", [[0, 1_440]])),
+      ],
+    };
+    const { db, client } = fakeDb({ ...data, tableDay: freshTableDay(NOW) });
+    const fileRead = vi.spyOn(db.shChannelGameDaily, "findMany");
+    const list = await getPopularGames(client, {
+      creatorProfileId: MAIN_PROFILE,
+      limit: 12,
+      now: NOW,
+    });
+    expect(
+      list.map((g) => [g.gameName, g.airtimeMinutes, g.avgViewers]),
+    ).toEqual([["League of Legends", 1_440, 7_250]]);
+    expect(fileRead.mock.calls[0]![0]!.where).toMatchObject({
+      OR: [
+        { creatorProfileId: MAIN_PROFILE },
+        { platform: "twitch", platformUserId: "caedrel" },
+        { platform: "twitch", platformUserId: "caedrel247" },
+      ],
+    });
+
+    // Without a fresh contact the lookups name the profile's own channel
+    // only, as before the change: the copy's day is not read.
+    expect(await games({ ...data, tableDay: staleTableDay(NOW) })).toEqual([
+      ["League of Legends", 300, 30_000],
+    ]);
+  });
+
+  it("names every channel that counts in every lookup, and never an excluded one", async () => {
+    const { db, client } = fakeDb({
+      ...ISHOWSPEED,
+      channels: [
+        ...ISHOWSPEED.channels,
+        channel("UC-speed", { platform: "youtube", mergedOn: "copy-yt" }),
+      ],
+      channelRows: [
+        ...ISHOWSPEED.channelRows,
+        { contactId: 7001n, platform: "yt", platformUserId: "UC-speed" },
+      ],
+      tableDay: freshTableDay(NOW),
+    });
+    const reads = {
+      games: vi.spyOn(db.shChannelGameDaily, "findMany"),
+      days: vi.spyOn(db.shChannelDaily, "findMany"),
+      rollups: vi.spyOn(db.channelGameDailyRollup, "findMany"),
+      sessions: vi.spyOn(db.streamSessionFact, "findMany"),
+    };
+    await getPopularGames(client, {
+      creatorProfileId: MAIN_PROFILE,
+      limit: 12,
+      now: NOW,
+    });
+    const profile = { creatorProfileId: MAIN_PROFILE };
+    const file = [
+      profile,
+      { platform: "twitch", platformUserId: "ishowspeed" },
+      { platform: "yt", platformUserId: "UC-speed" },
+    ];
+    const streams = [
+      profile,
+      { platform: "twitch", platformUserId: "ishowspeed" },
+      { platform: "yt", platformUserId: "UC-speed" },
+      { platform: "ytg", platformUserId: "UC-speed" },
+    ];
+    expect(reads.games.mock.calls[0]![0]!.where!.OR).toEqual(file);
+    // The second read of the daily file: the first is the contact lookup's.
+    expect(reads.days.mock.calls.at(-1)![0]!.where!.OR).toEqual(file);
+    expect(reads.rollups.mock.calls[0]![0]!.where!.OR).toEqual(streams);
+    expect(reads.sessions.mock.calls[0]![0]!.where!.OR).toEqual(streams);
+  });
+
+  it("dormant YouTube secondary (not live in the file's 90 days): its streams stay in Popular Games", async () => {
+    const rollups = [
+      rollup("UC-main", "2026-12-10", "Minecraft", "yt"),
+      rollup("UC-second", "2026-12-09", "Old Show", "ytg"),
+    ];
+    expect(
+      await games({
+        ...DORMANT_YOUTUBE_SECONDARY,
+        tableDay: freshTableDay(NOW),
+        channelGameDailyRollup: rollups,
+      }),
+    ).toEqual([
+      ["Minecraft", 60, 100],
+      ["Old Show", 60, 100],
+    ]);
+    // The same channel live in the daily file and still not under the
+    // contact (active_elsewhere): excluded.
+    expect(
+      await games({
+        ...DORMANT_YOUTUBE_SECONDARY,
+        active: [{ platform: "yt", platformUserId: "UC-second" }],
+        tableDay: freshTableDay(NOW),
+        channelGameDailyRollup: rollups,
+      }),
+    ).toEqual([["Minecraft", 60, 100]]);
+  });
+
+  it("Asmongold-shaped: the retired @asmongold is not live, so its streams stay though its followers do not", async () => {
+    expect(
+      await games({
+        ...ASMONGOLD,
+        tableDay: freshTableDay(NOW),
+        channelGameDailyRollup: [
+          rollup("zackrawrr", "2026-12-10", "World of Warcraft"),
+          rollup("asmongold", "2026-12-09", "Elden Ring"),
+        ],
+      }),
+    ).toEqual([
+      ["Elden Ring", 60, 100],
+      ["World of Warcraft", 60, 100],
+    ]);
+  });
+
+  it("LofiGirl-shaped: the channel under another contact is excluded", async () => {
+    expect(
+      await games({
+        ...LOFIGIRL,
+        tableDay: freshTableDay(NOW),
+        channelGameDailyRollup: [
+          rollup("lofigirl", "2026-12-10", "Music"),
+          rollup("lofi-extra", "2026-12-10", "Slots"),
+        ],
+      }),
+    ).toEqual([["Music", 60, 100]]);
+  });
+
+  it("header not confirmed under the contact: streams still follow the single contact, Kassan247 is excluded", async () => {
+    expect(
+      await games({
+        ...ISHOWSPEED,
+        ...speedGames,
+        channelRows: [],
+        tableDay: freshTableDay(NOW),
+      }),
+    ).toEqual([
+      ["IRL", 300, 100_000],
+      ["Just Chatting", 240, 50_000],
+    ]);
+  });
+
+  it("lookup failure: every row is kept, and the warning names the step and the error's class only", async () => {
+    const { db, client } = fakeDb({
+      ...ISHOWSPEED,
+      ...speedGames,
+      tableDay: freshTableDay(NOW),
+    });
+    vi.spyOn(db.shLiveMetric, "findMany").mockRejectedValue(
+      new Error(`timeout reading ${MAIN_PROFILE} kassan247`),
+    );
+    const list = await getPopularGames(client, {
+      creatorProfileId: MAIN_PROFILE,
+      limit: 12,
+      now: NOW,
+    });
+    expect(
+      list.map((g) => [g.gameName, g.airtimeMinutes, g.avgViewers]),
+    ).toEqual([
+      ["IRL", 300, 100_000],
+      ["Just Chatting", 240, 50_000],
+      ["Always On", 13_720, 1],
+    ]);
+    expect(warn.mock.calls).toEqual([
+      [
+        { step: "contact_rows", error: "Error" },
+        "Channel eligibility lookup failed, every channel is kept",
+      ],
+    ]);
+  });
+
+  it("SwaggFace-style: keeps rows filed under the profile whose channel id is no account of the creator", async () => {
+    // A Kick stream matched to the creator by name (the session file's id
+    // is not our account's): it is not a merged copy's channel.
+    expect(
+      await games({
+        ...ISHOWSPEED,
+        tableDay: freshTableDay(NOW),
+        streamSessionFact: [
+          session(
+            "1404642sh",
+            "2026-12-05T10:00:00Z",
+            "2026-12-05T11:00:00Z",
+            "Slots",
+            "kick",
+          ),
+        ],
+      }),
+    ).toEqual([["Slots", 60, 100]]);
+  });
+
+  it("a creator without a merged channel: no contact lookup", async () => {
+    const { db, client } = fakeDb({
+      channels: [channel("solo")],
+      tableDay: freshTableDay(NOW),
+      creatorRows: [creatorRow(7005n)],
+      shChannelGameDaily: [gameDay("solo", "2026-12-10", "Tibia", 60, 600n)],
+    });
+    const contactLookup = vi.spyOn(db.shLiveMetric, "findMany");
+    const list = await getPopularGames(client, {
+      creatorProfileId: MAIN_PROFILE,
+      limit: 12,
+      now: NOW,
+    });
+    expect(list.map((g) => g.gameName)).toEqual(["Tibia"]);
+    expect(contactLookup).not.toHaveBeenCalled();
   });
 });

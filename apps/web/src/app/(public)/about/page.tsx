@@ -12,6 +12,7 @@ import {
   DEFAULT_OG_IMAGE,
 } from "@/lib/constants/seo";
 import { TALENT_MANAGERS_ENABLED } from "@/lib/features";
+import { serializeJsonLd } from "@/lib/json-ld";
 
 const PAGE_PATH = "/about";
 const CANONICAL = `${SITE_URL}${PAGE_PATH}`;
@@ -76,7 +77,7 @@ function AboutJsonLd() {
   return (
     <script
       type="application/ld+json"
-      dangerouslySetInnerHTML={{ __html: JSON.stringify(schema) }}
+      dangerouslySetInnerHTML={{ __html: serializeJsonLd(schema) }}
     />
   );
 }

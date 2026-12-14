@@ -1,0 +1,31 @@
+-- Index backing the handle lookups of creator search
+-- (apps/web/src/server/services/creator-search.ts). A stored handle keeps
+-- the casing it was imported with ("TestUserABC"), so search compares
+-- lower("platformUsername"); the plain PlatformAccount_platformUsername_idx
+-- cannot serve that, and without this index each search reads the whole
+-- PlatformAccount table.
+--
+-- IF NOT EXISTS: the index may already exist, created out-of-band (see
+-- below), and then this migration is a no-op. Same pattern as
+-- 20260804070000_readd_search_trgm_indexes and
+-- 20260810120000_add_creator_list_sort_indexes.
+--
+-- Deployment: create the index BEFORE deploying this migration, out-of-band:
+--
+--   CREATE INDEX CONCURRENTLY IF NOT EXISTS "PlatformAccount_lower_platformUsername_idx" ON "PlatformAccount" (lower("platformUsername"));
+--   Confirm pg_index.indisvalid before continuing (a failed concurrent build
+--   can leave an invalid index), then run ANALYZE "PlatformAccount".
+--
+-- The plain CREATE INDEX below blocks writes to PlatformAccount for as long
+-- as the build takes, and CONCURRENTLY cannot run inside a migration
+-- transaction.
+--
+-- NOT declarable in schema.prisma: Prisma cannot declare an expression
+-- index. A `prisma migrate dev` run will report this as drift and try to
+-- DROP it — remove that statement before applying. This index has to be
+-- recorded in the warning block on model PlatformAccount in schema.prisma.
+--
+-- The query in creator-search.ts must keep the expression exactly as
+-- lower(pa."platformUsername"), or the planner will not use this index.
+CREATE INDEX IF NOT EXISTS "PlatformAccount_lower_platformUsername_idx"
+  ON "PlatformAccount" (lower("platformUsername"));

@@ -11,7 +11,7 @@ import {
   type SearchType,
 } from "@/lib/search";
 import { LOOKUP_CREATOR_SQL } from "@/server/services/creator-visibility";
-import { creatorSearchSql } from "@/server/services/creator-search";
+import { creatorSearchSql, escapeLike } from "@/server/services/creator-search";
 
 type CreatorSearchRow = {
   id: string;
@@ -39,7 +39,7 @@ export async function GET(request: Request) {
   if (rateLimited) return rateLimited;
 
   const { searchParams } = new URL(request.url);
-  const query = searchParams.get("q")?.trim();
+  const query = searchParams.get("q")?.trim().slice(0, 100);
   const requestedType = searchParams.get("type");
   const type = normalizeSearchType(requestedType);
 
@@ -72,7 +72,7 @@ export async function GET(request: Request) {
   // search box asks for every prefix typed, and an uncached lookup takes
   // 0.5-6 s. Stored already serialized: Upstash cannot hold a bigint.
   const { creators, games } = await cacheGetOrRefresh(
-    `search:v4:${type}:${query.toLowerCase()}`,
+    `search:v6:${type}:${query.toLowerCase()}`,
     {
       freshSeconds: CACHE_TTL.SEARCH_RESULTS,
       keepSeconds:
@@ -153,7 +153,7 @@ async function queryMatches(query: string, type: SearchType) {
           FROM "CreatorProfile" cp
           WHERE ${LOOKUP_CREATOR_SQL}
             AND ${creatorSearch.matches}
-          ORDER BY relevance DESC, cp."totalFollowers" DESC
+          ORDER BY ${creatorSearch.orderBy}
           LIMIT 10
         `);
 
@@ -169,7 +169,7 @@ async function queryMatches(query: string, type: SearchType) {
             similarity(g."searchText", ${query}) AS relevance
           FROM "Game" g
           WHERE g."searchText" % ${query}
-             OR g."searchText" ILIKE '%' || ${query} || '%'
+             OR g."searchText" ILIKE '%' || ${escapeLike(query)} || '%'
           ORDER BY relevance DESC, g."currentViewers" DESC
           LIMIT 10
         `);

@@ -489,7 +489,7 @@ model PlatformAccount {
   // MIGRATION DROP THESE. `prisma migrate dev` sees them as drift and will
   // emit DROP INDEX; delete those lines before applying. (This is exactly
   // how 20260312174050_add_report_lead destroyed the trigram search
-  // indexes in 2026-03.) Both are created in
+  // indexes in 2026-03.) The first two are created in
   // 20260810120000_add_creator_list_sort_indexes.
   //
   //   PlatformAccount_platform_audience_idx
@@ -501,6 +501,9 @@ model PlatformAccount {
   //   PlatformAccount_discoverySource_idx
   //     (discoverySource) WHERE discoverySource IS NOT NULL
   //     Pre-existing partial index; Prisma cannot express partial indexes.
+  //
+  //   PlatformAccount_lower_platformUsername_idx
+  //     (lower("platformUsername")) for exact handles (20261214000000).
   // ---------------------------------------------------------------------
 
   @@unique([platform, platformUserId])

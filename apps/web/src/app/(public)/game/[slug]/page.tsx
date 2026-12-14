@@ -10,6 +10,7 @@ import {
 } from "@/server/services/game-platform-metrics";
 import { loadGameSeries } from "@/server/services/game-series-load";
 import {
+  SLOT_MS,
   summarizeGameSeries,
   type SeriesFigures,
 } from "@/server/services/game-viewer-series";
@@ -37,6 +38,7 @@ import {
   GameRecentStreams,
   GameClips,
 } from "@/components/game";
+import { serializeJsonLd } from "@/lib/json-ld";
 
 type PageProps = {
   params: Promise<{ slug: string }>;
@@ -161,23 +163,21 @@ export default async function GamePage({ params }: PageProps) {
   }
 
   const latestSnapshot = game.viewerSnapshots[0] ?? null;
-  // serializeBigInt turned the Date into its ISO string.
+  // File-only games have no live snapshot. Pin both charts and the header
+  // to the same half-hour instead of skipping the header's series.
   const until = latestSnapshot
     ? new Date(String(latestSnapshot.snapshotAt))
-    : null;
+    : new Date(Math.floor(Date.now() / SLOT_MS) * SLOT_MS);
   // One card's data each: a failure empties the card, not the page.
   const lastCompleteDay = getLastCompleteStatsDay();
   const [platformMetrics, series, mostWatched, recentStreams, hasRanking] =
     await Promise.all([
       getGamePlatformMetrics({ gameId: game.id }),
-      // The 7 days ending at the newest snapshot, every platform.
-      until
-        ? loadGameSeries(db, {
-            gameId: game.id,
-            since: new Date(until.getTime() - WEEK_MS),
-            until,
-          })
-        : null,
+      loadGameSeries(db, {
+        gameId: game.id,
+        since: new Date(until.getTime() - WEEK_MS),
+        until,
+      }),
       lastCompleteDay
         .then((lastDay) => getGameMostWatched(db, game, lastDay))
         .catch(() => null),
@@ -187,8 +187,7 @@ export default async function GamePage({ params }: PageProps) {
       // Only the most watched games have a 30-day creator ranking to link to.
       hasGameRanking(game.slug).catch(() => false),
     ]);
-  const summary =
-    series && series.slots.length > 0 ? summarizeGameSeries(series) : null;
+  const summary = series.slots.length > 0 ? summarizeGameSeries(series) : null;
 
   // Shape header data
   const headerData = {
@@ -215,7 +214,7 @@ export default async function GamePage({ params }: PageProps) {
       : null,
   };
 
-  const chartUntil = until?.toISOString() ?? null;
+  const chartUntil = until.toISOString();
 
   const chartSeries = series && summary ? { series, summary } : null;
 
@@ -333,11 +332,13 @@ export default async function GamePage({ params }: PageProps) {
       <div className="noticed noticed-analytics min-h-screen">
         <script
           type="application/ld+json"
-          dangerouslySetInnerHTML={{ __html: JSON.stringify(jsonLd) }}
+          dangerouslySetInnerHTML={{ __html: serializeJsonLd(jsonLd) }}
         />
         <script
           type="application/ld+json"
-          dangerouslySetInnerHTML={{ __html: JSON.stringify(breadcrumbJsonLd) }}
+          dangerouslySetInnerHTML={{
+            __html: serializeJsonLd(breadcrumbJsonLd),
+          }}
         />
 
         <GameHeader game={headerData} />

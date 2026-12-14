@@ -2,7 +2,10 @@ import { NextResponse } from "next/server";
 import { db } from "@/server/db";
 import { cacheGet, cacheSet, CACHE_TTL } from "@/server/services/cache";
 import { loadGameSeries } from "@/server/services/game-series-load";
-import { summarizeGameSeries } from "@/server/services/game-viewer-series";
+import {
+  summarizeGameSeries,
+  windowSince,
+} from "@/server/services/game-viewer-series";
 
 const VALID_PERIODS = ["24h", "7d", "30d"] as const;
 
@@ -48,7 +51,9 @@ export async function GET(
   const { until, fixed } = parseUntil(searchParams.get("until"));
   const periodMs = PERIOD_MS[period as (typeof VALID_PERIODS)[number]];
   // A page-supplied end is fixed, so it is part of the key; "now" is not.
-  const cacheKey = `game:${slug}:series2:${period}:${fixed ? until.toISOString() : "latest"}`;
+  // series3: the 24h window lost its expired first slot (windowSince), so
+  // responses cached under series2 hold the old 24h numbers.
+  const cacheKey = `game:${slug}:series3:${period}:${fixed ? until.toISOString() : "latest"}`;
   const cached = await cacheGet(cacheKey);
   if (cached) {
     return NextResponse.json(cached);
@@ -68,7 +73,7 @@ export async function GET(
 
   const series = await loadGameSeries(db, {
     gameId: game.id,
-    since: new Date(until.getTime() - periodMs),
+    since: windowSince(until, periodMs),
     until,
   });
 

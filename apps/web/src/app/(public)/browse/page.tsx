@@ -16,6 +16,7 @@ import { GenreFilter } from "@/components/games/GenreFilter";
 import { VerticalPills } from "@/components/browse/VerticalPills";
 import { Suspense } from "react";
 import { Container } from "@/components/ui/Editorial";
+import { serializeJsonLd } from "@/lib/json-ld";
 
 export const revalidate = 300;
 
@@ -120,7 +121,7 @@ function ItemListJsonLd({
   return (
     <script
       type="application/ld+json"
-      dangerouslySetInnerHTML={{ __html: JSON.stringify(schema) }}
+      dangerouslySetInnerHTML={{ __html: serializeJsonLd(schema) }}
     />
   );
 }

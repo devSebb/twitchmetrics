@@ -24,6 +24,7 @@ import {
   CreatorViewToggle,
   CreatorGrid,
 } from "@/components/creators";
+import { serializeJsonLd } from "@/lib/json-ld";
 
 export const revalidate = 300; // ISR: revalidate every 5 minutes
 
@@ -204,7 +205,7 @@ function ItemListJsonLd({
   return (
     <script
       type="application/ld+json"
-      dangerouslySetInnerHTML={{ __html: JSON.stringify(schema) }}
+      dangerouslySetInnerHTML={{ __html: serializeJsonLd(schema) }}
     />
   );
 }

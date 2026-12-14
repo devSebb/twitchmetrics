@@ -82,7 +82,10 @@ export type GameSeries = {
    * Per platform, the highest minute inside each slot, where the slot comes
    * from Stream Hatchet's per-minute game file (applyGameFile); null where it
    * is a reading. A slot's value is its 30-minute mean, which is right for
-   * the averages and too low for a peak.
+   * the averages and too low for a peak. On a day from the daily game file,
+   * a slot that holds the time of one of that file's peaks has that peak
+   * (the highest, when several spellings of the game peaked in it). Such a
+   * slot has no live minutes: that tells the two apart.
    */
   peaks?: Partial<Record<SeriesPlatform, Values>>;
   /** The highest minute of those platforms together, per slot. */
@@ -92,6 +95,15 @@ export type GameSeries = {
    * comes from the per-minute game file; null where it is a reading.
    */
   liveMinutes?: Partial<Record<SeriesPlatform, Values>>;
+  /**
+   * Per platform, the slot's viewer-minutes exactly as the per-minute game
+   * file has them (its unrounded mean times the slot's 30 minutes); null
+   * where the slot is a reading. The averages count these: `viewers` is
+   * rounded, and over a few live minutes that rounding reads above the peak
+   * (20 viewers for 16 minutes: a mean of 10.67, shown as 11, and 11 * 30
+   * minutes over 16 live ones is 21).
+   */
+  viewerMinutes?: Partial<Record<SeriesPlatform, Values>>;
   /** The minutes of each slot the game was live on any of those platforms. */
   liveTotals?: Values;
   /**
@@ -100,9 +112,35 @@ export type GameSeries = {
    * no per-minute data (the game averaged under 10 viewers that day).
    */
   dayTotals?: Partial<Record<SeriesPlatform, Record<string, DayTotals>>>;
+  /**
+   * Per platform and UTC day (ISO date), the daily game file's peak viewers
+   * that have no time, for the days in `dayTotals`: the highest of the
+   * game's spellings. A peak with its time is in `peaks`, in its slot, and
+   * not here.
+   */
+  dayPeaks?: Partial<Record<SeriesPlatform, Record<string, number>>>;
+  /**
+   * The window's end (ISO), as asked for. The slots can stop before it: the
+   * newest slots without a value are trimmed. The last 24 hours are counted
+   * back from here, not from the last slot (summarizeGameSeries).
+   */
+  until?: string;
 };
 
 export type DayTotals = { watched: number; live: number };
+
+/**
+ * A day's peaks in the daily game file. `timed`: one per spelling of the
+ * game whose peak has its time (UTC ms). They are kept apart, because which
+ * of them is inside a window is known only on the window's slots: the
+ * highest spelling can have peaked before the last 24 hours and a lower one
+ * inside them. `untimed`: the highest peak among the spellings without a
+ * time, or null.
+ */
+export type DayPeaks = {
+  timed: { peak: number; at: number }[];
+  untimed: number | null;
+};
 
 export type SlotRun = [first: number, last: number];
 
@@ -117,7 +155,7 @@ type SlotValue = { viewers: number; channels: number | null };
  */
 const CARRY_SLOTS = 2;
 
-export function buildGameSeries(input: {
+type GameSeriesInput = {
   readings: SeriesReading[];
   /** Slots whose Stream Hatchet call kept every game. */
   allGamesSlots?: ReadonlySet<number>;
@@ -125,7 +163,16 @@ export function buildGameSeries(input: {
   topGamesSlots?: ReadonlySet<number>;
   since: Date;
   until: Date;
-}): GameSeries {
+};
+
+/**
+ * The readings on the whole window: every slot from `since` to `until` and
+ * a column for every platform, also where nothing was read. Stream Hatchet's
+ * files go on this grid (applyGameFile) before it is trimmed
+ * (trimGameSeries): they know days and slots the readings don't, and a day
+ * counts as whole by the window, not by where the readings start.
+ */
+export function buildGameGrid(input: GameSeriesInput): GameSeries {
   const first = slotOf(input.since);
   const last = slotOf(input.until);
   const allGames = (slot: number) => input.allGamesSlots?.has(slot) ?? false;
@@ -188,40 +235,138 @@ export function buildGameSeries(input: {
     return null;
   };
 
-  const columns = SERIES_PLATFORMS.map((platform) => {
+  const series: GameSeries = {
+    slots: [],
+    viewers: {},
+    channels: {},
+    until: input.until.toISOString(),
+  };
+  for (let slot = first; slot <= last; slot += SLOT_MS) {
+    series.slots.push(new Date(slot).toISOString());
+  }
+  for (const platform of SERIES_PLATFORMS) {
     const viewers: Values = [];
     const channels: Values = [];
     for (let slot = first; slot <= last; slot += SLOT_MS) {
       viewers.push(pick(platform, slot, "viewers"));
       channels.push(pick(platform, slot, "channels"));
     }
-    return { platform, viewers, channels };
-  });
+    series.viewers[platform] = viewers;
+    series.channels[platform] = channels;
+  }
+  return series;
+}
 
-  // Start at the first slot anything was read, so a game tracked for three
-  // days doesn't open a 30-day chart on 27 empty ones.
+/**
+ * Cuts a series to the slots from the first to the last one with a value,
+ * so a game tracked for three days doesn't open a 30-day chart on 27 empty
+ * ones. A slot has a value when a platform has viewers or a peak in it, when
+ * the per-minute file has a total for it, or when its day comes from the
+ * daily game file: a quiet day that is in that file only keeps its slots.
+ * Platforms left without a value are dropped. With no value anywhere the
+ * series is empty.
+ */
+export function trimGameSeries(series: GameSeries): GameSeries {
+  const slotCount = series.slots.length;
+  const fileDays = new Set<string>();
+  for (const days of [
+    ...Object.values(series.dayTotals ?? {}),
+    ...Object.values(series.dayPeaks ?? {}),
+  ]) {
+    for (const day of Object.keys(days)) fileDays.add(day);
+  }
+  const columns = [
+    ...Object.values(series.viewers),
+    ...Object.values(series.peaks ?? {}),
+    series.peakTotals ?? [],
+    series.liveTotals ?? [],
+  ];
   const hasValue = (index: number) =>
-    columns.some((column) => column.viewers[index] !== null);
-  const slotCount = (last - first) / SLOT_MS + 1;
+    columns.some((values) => values[index] != null) ||
+    fileDays.has(dayOf(series.slots[index]!));
   let start = 0;
   while (start < slotCount && !hasValue(start)) start++;
   let end = slotCount;
   while (end > start && !hasValue(end - 1)) end--;
-
-  const series: GameSeries = { slots: [], viewers: {}, channels: {} };
-  for (let index = start; index < end; index++) {
-    series.slots.push(new Date(first + index * SLOT_MS).toISOString());
+  if (start === end) {
+    return {
+      slots: [],
+      viewers: {},
+      channels: {},
+      ...(series.until === undefined ? {} : { until: series.until }),
+    };
   }
-  for (const column of columns) {
-    const viewers = column.viewers.slice(start, end);
+
+  const cut = (values: Values) => values.slice(start, end);
+  const cutEach = (columns: Partial<Record<SeriesPlatform, Values>>) => {
+    const kept: Partial<Record<SeriesPlatform, Values>> = {};
+    for (const platform of SERIES_PLATFORMS) {
+      const values = columns[platform];
+      if (values) kept[platform] = cut(values);
+    }
+    return kept;
+  };
+  const trimmed: GameSeries = {
+    ...series,
+    slots: series.slots.slice(start, end),
+    viewers: {},
+    channels: {},
+  };
+  for (const platform of SERIES_PLATFORMS) {
+    const viewers = cut(series.viewers[platform] ?? []);
     if (viewers.every((value) => value === null)) continue;
-    series.viewers[column.platform] = viewers;
-    const channels = column.channels.slice(start, end);
+    trimmed.viewers[platform] = viewers;
+    const channels = cut(series.channels[platform] ?? []);
     if (channels.some((value) => value !== null)) {
-      series.channels[column.platform] = channels;
+      trimmed.channels[platform] = channels;
     }
   }
-  return series;
+  if (series.peaks) trimmed.peaks = cutEach(series.peaks);
+  if (series.liveMinutes) trimmed.liveMinutes = cutEach(series.liveMinutes);
+  if (series.viewerMinutes) {
+    trimmed.viewerMinutes = cutEach(series.viewerMinutes);
+  }
+  if (series.peakTotals) trimmed.peakTotals = cut(series.peakTotals);
+  if (series.liveTotals) trimmed.liveTotals = cut(series.liveTotals);
+  if (series.estimated) {
+    // Filled slots have a value, so a run is never cut: it only moves.
+    trimmed.estimated = {};
+    for (const platform of SERIES_PLATFORMS) {
+      const runs = series.estimated[platform];
+      if (!runs) continue;
+      trimmed.estimated[platform] = runs.map(
+        ([first, last]): SlotRun => [first - start, last - start],
+      );
+    }
+  }
+  return trimmed;
+}
+
+/**
+ * The readings for a window, cut to the slots anything was read in. Where
+ * Stream Hatchet's files are applied too, they go on the grid first
+ * (buildGameGrid, loadGameSeries).
+ */
+export function buildGameSeries(input: GameSeriesInput): GameSeries {
+  return trimGameSeries(buildGameGrid(input));
+}
+
+/**
+ * The `since` to load a period's window with. A series holds the slots from
+ * `since` to `until`, both included, so `until` minus 24 hours gives 49
+ * slots, and the first one starts 24 hours before the end or earlier: it has
+ * expired. The header's 24-hour peak leaves that slot out, and the 24h
+ * chart's peak is its whole window's, so the two disagreed whenever the
+ * day's high sat in it (CS2, QA 2026-12-14: header 617,052, chart
+ * 1,626,317). A 24h window therefore starts one slot later, at the first
+ * slot that starts after `until` minus 24 hours: the same 48 slots as the
+ * header's. The 7d and 30d windows keep their first slot: their peaks are
+ * the whole period's and no figure counts them in hours.
+ */
+export function windowSince(until: Date, periodMs: number): Date {
+  return new Date(
+    until.getTime() - periodMs + (periodMs === DAY_MS ? SLOT_MS : 0),
+  );
 }
 
 /** Above this share of a day's slots without a Twitch reading, we were down. */
@@ -332,6 +477,8 @@ export type GameFileSlots = {
   liveTotals?: ReadonlyMap<number, number>;
   /** platform -> UTC day start (ms) -> the daily game file's totals. */
   days?: Partial<Record<SeriesPlatform, ReadonlyMap<number, DayTotals>>>;
+  /** platform -> UTC day start (ms) -> the daily game file's peaks that day. */
+  dayPeaks?: Partial<Record<SeriesPlatform, ReadonlyMap<number, DayPeaks>>>;
 };
 
 /**
@@ -351,6 +498,7 @@ export function applyGameFile(
   const channels = { ...series.channels };
   const peaks: NonNullable<GameSeries["peaks"]> = {};
   const liveMinutes: NonNullable<GameSeries["liveMinutes"]> = {};
+  const viewerMinutes: NonNullable<GameSeries["viewerMinutes"]> = {};
   let covered = false;
 
   for (const platform of SERIES_PLATFORMS) {
@@ -364,6 +512,7 @@ export function applyGameFile(
       new Array<number | null>(slotStarts.length).fill(null);
     const peakValues = new Array<number | null>(slotStarts.length).fill(null);
     const liveValues = new Array<number | null>(slotStarts.length).fill(null);
+    const minuteValues = new Array<number | null>(slotStarts.length).fill(null);
     let any = false;
     slotStarts.forEach((start, index) => {
       const value = slots.get(start);
@@ -372,6 +521,8 @@ export function applyGameFile(
       channelValues[index] = Math.round(value.channels);
       peakValues[index] = value.peak;
       liveValues[index] = value.liveMinutes;
+      // Unrounded, for the averages (GameSeries.viewerMinutes).
+      minuteValues[index] = value.viewers * SLOT_MINUTES;
       any = true;
     });
     if (!any) continue;
@@ -380,6 +531,7 @@ export function applyGameFile(
     channels[platform] = channelValues;
     peaks[platform] = peakValues;
     liveMinutes[platform] = liveValues;
+    viewerMinutes[platform] = minuteValues;
   }
   // Whole days only: a day the window cuts keeps its readings.
   const slotsPerDay = DAY_MS / SLOT_MS;
@@ -389,11 +541,44 @@ export function applyGameFile(
     slotCounts.set(day, (slotCounts.get(day) ?? 0) + 1);
   }
   const dayTotals: NonNullable<GameSeries["dayTotals"]> = {};
+  // A day's peaks come from the same file as its totals, where the file
+  // gives any. One with its time goes in the slot that holds that time, also
+  // on a day the window cuts: every window with that slot counts it, and no
+  // other. Each spelling's goes in on its own, and the highest in a slot
+  // stays. One without a time stays with its whole day (dayPeaks), and so
+  // does one whose time is not inside its own day.
+  const dayPeaks: NonNullable<GameSeries["dayPeaks"]> = {};
+  const slotIndex = new Map(slotStarts.map((start, index) => [start, index]));
   for (const platform of SERIES_PLATFORMS) {
+    // A day the per-minute file covers for the platform has its own peaks.
+    // The daily file's is a second source for the same day and the two can
+    // disagree, so it is not taken there.
+    const minuteDays = new Set<number>();
+    for (const start of file.platforms[platform]?.keys() ?? []) {
+      minuteDays.add(Math.floor(start / DAY_MS) * DAY_MS);
+    }
     for (const [day, totals] of file.days?.[platform] ?? []) {
+      const candidates = minuteDays.has(day)
+        ? undefined
+        : file.dayPeaks?.[platform]?.get(day);
+      let untimed = candidates?.untimed ?? null;
+      for (const { peak, at } of candidates?.timed ?? []) {
+        if (at < day || at >= day + DAY_MS) {
+          untimed = Math.max(untimed ?? 0, peak);
+          continue;
+        }
+        const index = slotIndex.get(Math.floor(at / SLOT_MS) * SLOT_MS);
+        if (index === undefined) continue;
+        const values = (peaks[platform] ??= new Array<number | null>(
+          slotStarts.length,
+        ).fill(null));
+        values[index] = Math.max(values[index] ?? 0, peak);
+        covered = true;
+      }
       if (slotCounts.get(day) !== slotsPerDay) continue;
-      (dayTotals[platform] ??= {})[new Date(day).toISOString().slice(0, 10)] =
-        totals;
+      const date = new Date(day).toISOString().slice(0, 10);
+      (dayTotals[platform] ??= {})[date] = totals;
+      if (untimed !== null) (dayPeaks[platform] ??= {})[date] = untimed;
       covered = true;
     }
   }
@@ -401,10 +586,12 @@ export function applyGameFile(
   return {
     ...series,
     ...(Object.keys(dayTotals).length > 0 ? { dayTotals } : {}),
+    ...(Object.keys(dayPeaks).length > 0 ? { dayPeaks } : {}),
     viewers,
     channels,
     peaks,
     liveMinutes,
+    viewerMinutes,
     peakTotals: slotStarts.map((start) => file.peakTotals.get(start) ?? null),
     liveTotals: slotStarts.map((start) => file.liveTotals?.get(start) ?? null),
   };
@@ -501,13 +688,21 @@ export type GameSeriesSummary = {
   /** Mean over the window per platform; the total is their sum. */
   avgChannels: SeriesFigures;
   /**
-   * Highest slot per platform in the window's last 24 hours. The total is the
-   * highest slot of all platforms together, not the sum of the rows: they
-   * peak at different moments. Peaks are readings only: slots filled with a
-   * day's average are left out.
+   * Highest slot per platform in the window's last 24 hours: the slots that
+   * start after the series' `until` minus 24 hours (without `until`, its
+   * last 48 slots). The total is the highest slot of all platforms together,
+   * not the sum of the rows: they peak at different moments. Peaks are
+   * readings only: slots filled with a day's average are left out. A day
+   * from the daily game file counts that file's peak: in the slot that holds
+   * its time, or, without a time, only when the whole day is inside the 24
+   * hours.
    */
   peakViewers24h: SeriesFigures;
-  /** Highest slot of all platforms together, over the whole window. */
+  /**
+   * Highest slot of all platforms together, over the whole window, and at
+   * least the daily game file's peak of each day taken from that file, with
+   * a time or without.
+   */
   peakViewers: number;
 };
 
@@ -529,13 +724,14 @@ type LiveSums = { watched: number; live: number; any: boolean };
 /**
  * A platform's viewer-minutes and live minutes over the series. A day from
  * the daily game file counts as that file gives it; a slot from the
- * per-minute file knows its live minutes; a reading with viewers counts as a
- * whole slot.
+ * per-minute file knows its live minutes and its exact viewer-minutes; a
+ * reading with viewers counts as a whole slot at its value.
  */
 function liveSums(series: GameSeries, platform: SeriesPlatform): LiveSums {
   const values = series.viewers[platform];
   const days = series.dayTotals?.[platform];
   const liveMinutes = series.liveMinutes?.[platform];
+  const viewerMinutes = series.viewerMinutes?.[platform];
   const sums: LiveSums = { watched: 0, live: 0, any: false };
   for (const totals of Object.values(days ?? {})) {
     sums.watched += totals.watched;
@@ -545,7 +741,7 @@ function liveSums(series: GameSeries, platform: SeriesPlatform): LiveSums {
   values?.forEach((value, index) => {
     if (value === null || days?.[dayOf(series.slots[index]!)]) return;
     sums.any = true;
-    sums.watched += value * SLOT_MINUTES;
+    sums.watched += viewerMinutes?.[index] ?? value * SLOT_MINUTES;
     sums.live += liveMinutes?.[index] ?? (value > 0 ? SLOT_MINUTES : 0);
   });
   return sums;
@@ -602,7 +798,17 @@ export function summarizeGameSeries(series: GameSeries): GameSeriesSummary {
   // A day's slack: a reading or two missed at the window's edge is not a
   // shorter window worth flagging.
   const lateFrom = DAY_MS / SLOT_MS;
-  const dayStart = Math.max(0, slotCount - DAY_MS / SLOT_MS);
+  // The last 24 hours, by time: the slots that start after `until` minus 24
+  // hours. The slot that starts exactly there has expired. Counting 48 slots
+  // back from the last one reaches further back than 24 hours when the
+  // newest slots had no value and were trimmed. A series without `until`
+  // has only its slots to count.
+  const expired = series.until ? Date.parse(series.until) - DAY_MS : NaN;
+  let dayStart = Math.max(0, slotCount - DAY_MS / SLOT_MS);
+  if (Number.isFinite(expired)) {
+    dayStart = series.slots.findIndex((slot) => Date.parse(slot) > expired);
+    if (dayStart < 0) dayStart = slotCount;
+  }
   // Peaks are readings only.
   const readings: GameSeries["viewers"] = {};
   for (const platform of SERIES_PLATFORMS) {
@@ -621,9 +827,9 @@ export function summarizeGameSeries(series: GameSeries): GameSeriesSummary {
   ): SeriesFigures => {
     const rows: PlatformFigure[] = [];
     for (const platform of SERIES_PLATFORMS) {
-      const values = columns[platform];
-      let value = values ? mean(values) : null;
-      if (values && whileLive) {
+      const values = columns[platform] ?? [];
+      let value = mean(values);
+      if (whileLive) {
         const sums = liveSums(series, platform);
         value = !sums.any
           ? null
@@ -631,7 +837,7 @@ export function summarizeGameSeries(series: GameSeries): GameSeriesSummary {
             ? Math.round(sums.watched / sums.live)
             : 0;
       }
-      if (!values || value === null) continue;
+      if (value === null) continue;
       const firstIndex = values.findIndex((entry) => entry !== null);
       rows.push({
         platform,
@@ -642,31 +848,94 @@ export function summarizeGameSeries(series: GameSeries): GameSeriesSummary {
     return { rows, total: rows.reduce((sum, row) => sum + row.value, 0) };
   };
 
+  // A day from the daily game file has no per-minute slots, and its average
+  // is the file's (liveSums) while our 30-minute readings miss its real
+  // peak: the average read above the peak (Dream Corps, QA 2026-12-14: 7d
+  // average 2, peak 1). So the file's own peak of such a day counts as well.
+  // With its time it is in `peaks`, in the slot that holds it: a peak in a
+  // slot with no live minutes is the daily file's, not the per-minute file's.
+  const timed = (platform: SeriesPlatform, index: number) =>
+    series.peaks?.[platform]?.[index] != null &&
+    series.liveMinutes?.[platform]?.[index] == null;
+  // Without a time it counts where its whole day does: the highest of a
+  // platform's days whose first slot is at `from` or later, or of all its
+  // days. A day in `dayPeaks` has all its slots in the series.
+  const dailyPeak = (platform: SeriesPlatform, from?: number): number => {
+    let peak = 0;
+    const days = Object.entries(series.dayPeaks?.[platform] ?? {});
+    for (const [day, value] of days) {
+      if (
+        from === undefined ||
+        series.slots.indexOf(`${day}T00:00:00.000Z`) >= from
+      ) {
+        peak = Math.max(peak, value);
+      }
+    }
+    return peak;
+  };
+  const dailyPeaks = (from?: number) =>
+    Math.max(...SERIES_PLATFORMS.map((platform) => dailyPeak(platform, from)));
+
   // Where a slot comes from the per-minute file, its peak is the highest
-  // minute, not the slot's mean.
+  // minute, not the slot's mean. The daily file's peak doesn't replace the
+  // slot's reading: the higher of the two counts.
   const peakRows: PlatformFigure[] = [];
-  const peakColumns: GameSeries["viewers"] = {};
   for (const platform of SERIES_PLATFORMS) {
-    const values = readings[platform];
-    if (!values) continue;
+    const values = readings[platform] ?? series.peaks?.[platform] ?? [];
     const filePeaks = series.peaks?.[platform];
     const column = filePeaks
-      ? values.map((value, index) => filePeaks[index] ?? value)
+      ? values.map((value, index) => {
+          const peak = filePeaks[index];
+          if (peak == null) return value;
+          return timed(platform, index) ? Math.max(peak, value ?? 0) : peak;
+        })
       : values;
-    peakColumns[platform] = column;
-    peakRows.push({ platform, value: highest(column, dayStart), since: null });
+    const value = Math.max(
+      highest(column, dayStart),
+      dailyPeak(platform, dayStart),
+    );
+    if (!readings[platform] && !value) continue;
+    peakRows.push({
+      platform,
+      value,
+      since: null,
+    });
   }
   // All platforms together: the file's platforms at their highest minute
   // together, plus the slot's reading of every other platform.
   const totals = columnTotals(readings, slotCount).map((total, index) => {
     const fileTotal = series.peakTotals?.[index];
-    if (fileTotal == null) return total;
-    let others = 0;
-    for (const platform of SERIES_PLATFORMS) {
-      if (series.peaks?.[platform]?.[index] != null) continue;
-      others += readings[platform]?.[index] ?? 0;
+    let best = total;
+    if (fileTotal != null) {
+      let others = 0;
+      for (const platform of SERIES_PLATFORMS) {
+        // A platform with the daily file's peak here is not in the file's
+        // total: its reading still counts.
+        if (
+          series.peaks?.[platform]?.[index] != null &&
+          !timed(platform, index)
+        ) {
+          continue;
+        }
+        others += readings[platform]?.[index] ?? 0;
+      }
+      best = fileTotal + others;
     }
-    return fileTotal + others;
+    // A platform at its daily peak, plus the slot's reading of every
+    // platform with no peak here. Two peaks are never added up: they are
+    // not known to be the same minute. The highest such moment counts.
+    for (const platform of SERIES_PLATFORMS) {
+      let moment = series.peaks?.[platform]?.[index];
+      if (moment == null || !timed(platform, index)) continue;
+      for (const other of SERIES_PLATFORMS) {
+        if (other === platform || series.peaks?.[other]?.[index] != null) {
+          continue;
+        }
+        moment += readings[other]?.[index] ?? 0;
+      }
+      best = Math.max(best ?? 0, moment);
+    }
+    return best;
   });
 
   const avgViewers = averages(series.viewers, true);
@@ -684,16 +953,34 @@ export function summarizeGameSeries(series: GameSeries): GameSeriesSummary {
   return {
     avgViewers: { rows: avgViewers.rows, total: together ?? avgViewers.total },
     avgChannels: averages(series.channels),
-    peakViewers24h: { rows: peakRows, total: highest(totals, dayStart) },
-    peakViewers: highest(totals),
+    // One platform's daily peak is a moment all platforms together were at
+    // least that high: the highest one counts, never a sum.
+    peakViewers24h: {
+      rows: peakRows,
+      total: Math.max(highest(totals, dayStart), dailyPeaks(dayStart)),
+    },
+    peakViewers: Math.max(highest(totals), dailyPeaks()),
   };
 }
 
 /**
- * The readings for the slots from `since` to `until`, both included. Pages
- * read loadGameSeries (game-series-load.ts), which also fills outage days.
+ * The readings for the slots from `since` to `until`, both included, cut to
+ * the slots anything was read in. Pages read loadGameSeries
+ * (game-series-load.ts), which also applies Stream Hatchet's files and fills
+ * outage days.
  */
 export async function getGameSeries(
+  prisma: PrismaClient,
+  input: { gameId: string; since: Date; until: Date },
+): Promise<GameSeries> {
+  return trimGameSeries(await readGameGrid(prisma, input));
+}
+
+/**
+ * The same readings on the whole window, untrimmed (buildGameGrid): what
+ * loadGameSeries applies Stream Hatchet's files to before it trims.
+ */
+export async function readGameGrid(
   prisma: PrismaClient,
   input: { gameId: string; since: Date; until: Date },
 ): Promise<GameSeries> {
@@ -761,7 +1048,7 @@ export async function getGameSeries(
     );
   }
 
-  return buildGameSeries({
+  return buildGameGrid({
     readings,
     allGamesSlots,
     topGamesSlots,

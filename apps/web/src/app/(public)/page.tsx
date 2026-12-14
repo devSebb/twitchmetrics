@@ -19,6 +19,7 @@ import {
 import { getTrendingCreators } from "@/server/services/trending";
 import type { Platform } from "@twitchmetrics/database";
 import { TALENT_MANAGERS_ENABLED } from "@/lib/features";
+import { serializeJsonLd } from "@/lib/json-ld";
 
 /** Hero carousel shows the fastest-growing creators; the Trending Creators
  * card lower down continues the same ranking from where the carousel stops. */
@@ -145,7 +146,7 @@ function JsonLd() {
   return (
     <script
       type="application/ld+json"
-      dangerouslySetInnerHTML={{ __html: JSON.stringify(schema) }}
+      dangerouslySetInnerHTML={{ __html: serializeJsonLd(schema) }}
     />
   );
 }

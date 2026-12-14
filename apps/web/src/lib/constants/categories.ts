@@ -60,7 +60,9 @@ type GameForClassify = {
 };
 
 export function classifyVertical(game: GameForClassify): Vertical {
-  const override = NON_GAME_CATEGORIES[game.name];
+  const override = Object.hasOwn(NON_GAME_CATEGORIES, game.name)
+    ? NON_GAME_CATEGORIES[game.name]
+    : undefined;
   if (override) return override;
   if (game.igdbId !== null) return "gaming";
   return "gaming";
