@@ -215,9 +215,23 @@ export function loadGameNameSources(
       ],
     };
   });
-  value.catch(() => sourcesCache.delete(db));
+  // Only its own entry: a failed read must not evict a newer one.
+  value.catch(() => {
+    if (sourcesCache.get(db)?.value === value) sourcesCache.delete(db);
+  });
   sourcesCache.set(db, { expiresAt: Date.now() + SOURCES_TTL_MS, value });
   return value;
+}
+
+/** Read the catalog again, after `stale` turned out to miss a game. */
+function refreshGameNameSources(
+  db: PrismaClient,
+  stale: Promise<GameNameSources>,
+): Promise<GameNameSources> {
+  // Drop the cache only if it still holds the promise this call saw. A
+  // parallel call may already have replaced it; then just reuse that one.
+  if (sourcesCache.get(db)?.value === stale) sourcesCache.delete(db);
+  return loadGameNameSources(db);
 }
 
 const VARIANTS_TTL_MS = 10 * 60 * 1000;
@@ -230,7 +244,8 @@ type VariantScan = {
   /** Normalised name -> every spelling the rollups hold for it. */
   value: Promise<Map<string, string[]>>;
 };
-const variantScans = new WeakMap<object, VariantScan[]>();
+/** By catalog snapshot: a scan only holds the names its catalog had. */
+const variantScans = new WeakMap<GameNameSources, VariantScan[]>();
 
 /**
  * Every spelling the rollups used since `sinceDay` for the names in the
@@ -241,7 +256,8 @@ const variantScans = new WeakMap<object, VariantScan[]>();
  * about: 0.3-1.4 s, and 12 s when the rows were not in memory (prod,
  * 2026-12-03). A game page asked three times per render, once per card. One
  * read for all catalog names costs the same as one for a single game, so it
- * is done once per 10 minutes per client and every game is answered from it.
+ * is done once per 10 minutes per catalog snapshot and every game is answered
+ * from it.
  */
 function scanCatalogVariants(
   db: PrismaClient,
@@ -298,7 +314,7 @@ function catalogVariantsSince(
 ): Promise<Map<string, string[]>> {
   const now = Date.now();
   const wanted = since.toISOString().slice(0, 10);
-  const scans = (variantScans.get(db) ?? []).filter(
+  const scans = (variantScans.get(sources) ?? []).filter(
     (scan) => scan.expiresAt > now,
   );
   const covering = scans.find((scan) => scan.sinceDay <= wanted);
@@ -313,11 +329,11 @@ function catalogVariantsSince(
     expiresAt: now + VARIANTS_TTL_MS,
     value: scanCatalogVariants(db, sources, sinceDay),
   };
-  variantScans.set(db, [...scans, scan]);
+  variantScans.set(sources, [...scans, scan]);
   scan.value.catch(() => {
     variantScans.set(
-      db,
-      (variantScans.get(db) ?? []).filter((other) => other !== scan),
+      sources,
+      (variantScans.get(sources) ?? []).filter((other) => other !== scan),
     );
   });
   return scan.value;
@@ -360,7 +376,18 @@ export async function streamHatchetNamesForGame(
   gameId: string,
   since: Date,
 ): Promise<{ all: string[]; youtube: string[] }> {
-  const sources = await loadGameNameSources(db);
+  const loading = loadGameNameSources(db);
+  let sources = await loading;
+  if (!sources.games.some((game) => game.id === gameId)) {
+    // Not in the cached catalog: a game approved since it was read, or an
+    // id that does not exist. Only the first is worth one fresh read.
+    const game = await db.game.findUnique({
+      where: { id: gameId },
+      select: { id: true },
+    });
+    if (!game) return { all: [], youtube: [] };
+    sources = await refreshGameNameSources(db, loading);
+  }
   const index = indexGamesByName(sources.games, sources.aliases);
   const names = await streamHatchetNameVariants(
     db,

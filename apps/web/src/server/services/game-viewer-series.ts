@@ -358,15 +358,13 @@ export function buildGameSeries(input: GameSeriesInput): GameSeries {
  * expired. The header's 24-hour peak leaves that slot out, and the 24h
  * chart's peak is its whole window's, so the two disagreed whenever the
  * day's high sat in it (CS2, QA 2026-12-14: header 617,052, chart
- * 1,626,317). A 24h window therefore starts one slot later, at the first
- * slot that starts after `until` minus 24 hours: the same 48 slots as the
- * header's. The 7d and 30d windows keep their first slot: their peaks are
- * the whole period's and no figure counts them in hours.
+ * 1,626,317). Every window therefore starts one slot later, at the first
+ * slot that starts after `until` minus its period, so it holds the period's
+ * slots and no more: 48 for 24h (the header's), 336 for 7d, 1,440 for 30d,
+ * the same count when `until` is not on a slot boundary.
  */
 export function windowSince(until: Date, periodMs: number): Date {
-  return new Date(
-    until.getTime() - periodMs + (periodMs === DAY_MS ? SLOT_MS : 0),
-  );
+  return new Date(until.getTime() - periodMs + SLOT_MS);
 }
 
 /** Above this share of a day's slots without a Twitch reading, we were down. */

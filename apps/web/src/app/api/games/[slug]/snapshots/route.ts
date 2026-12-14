@@ -51,9 +51,9 @@ export async function GET(
   const { until, fixed } = parseUntil(searchParams.get("until"));
   const periodMs = PERIOD_MS[period as (typeof VALID_PERIODS)[number]];
   // A page-supplied end is fixed, so it is part of the key; "now" is not.
-  // series3: the 24h window lost its expired first slot (windowSince), so
-  // responses cached under series2 hold the old 24h numbers.
-  const cacheKey = `game:${slug}:series3:${period}:${fixed ? until.toISOString() : "latest"}`;
+  // series4: the 7d and 30d windows lost their extra first slot
+  // (windowSince), so responses cached under series3 hold the old numbers.
+  const cacheKey = `game:${slug}:series4:${period}:${fixed ? until.toISOString() : "latest"}`;
   const cached = await cacheGet(cacheKey);
   if (cached) {
     return NextResponse.json(cached);

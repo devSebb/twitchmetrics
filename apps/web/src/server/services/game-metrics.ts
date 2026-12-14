@@ -102,7 +102,13 @@ export function deriveGameMetrics(
   snapshots: SnapshotLike[],
   now: Date = new Date(),
 ): GameDerivedMetrics {
-  if (snapshots.length === 0) {
+  const ordered = snapshots
+    .filter((snapshot) => snapshot.snapshotAt.getTime() <= now.getTime())
+    .sort(
+      (left, right) => left.snapshotAt.getTime() - right.snapshotAt.getTime(),
+    );
+  const latest = ordered[ordered.length - 1];
+  if (!latest) {
     return {
       currentViewers: 0,
       currentChannels: 0,
@@ -113,18 +119,14 @@ export function deriveGameMetrics(
     };
   }
 
-  const ordered = [...snapshots].sort(
-    (left, right) => left.snapshotAt.getTime() - right.snapshotAt.getTime(),
-  );
-  const latest = ordered[ordered.length - 1]!;
   const since24h = now.getTime() - DAY_MS;
   const since7d = now.getTime() - WEEK_MS;
 
   const last24h = ordered.filter(
-    (snapshot) => snapshot.snapshotAt.getTime() >= since24h,
+    (snapshot) => snapshot.snapshotAt.getTime() > since24h,
   );
   const last7d = ordered.filter(
-    (snapshot) => snapshot.snapshotAt.getTime() >= since7d,
+    (snapshot) => snapshot.snapshotAt.getTime() > since7d,
   );
   // Averages are time-weighted like viewer hours: an unweighted mean let
   // duplicate retry snapshots skew avgViewers7d above peakViewers24h.

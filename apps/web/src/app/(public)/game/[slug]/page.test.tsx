@@ -23,6 +23,12 @@ vi.mock("@/components/ui/Appearance", () => components);
 vi.mock("@/components/creator/EditorialSections", () => components);
 vi.mock("@/server/db", () => ({ db: { game: { findUnique } } }));
 vi.mock("@/server/services/game-series-load", () => ({ loadGameSeries }));
+// For the 7d API the page's figures are compared with.
+vi.mock("@/server/services/cache", () => ({
+  cacheGet: async () => null,
+  cacheSet: async () => {},
+  CACHE_TTL: { GAME_SNAPSHOTS: 60 },
+}));
 vi.mock("@/server/services/game-platform-metrics", () => ({
   getGamePlatformMetrics: async () => null,
   captionSince: () => "",
@@ -45,6 +51,7 @@ vi.mock("@/server/services/creator-streaming-stats", () => ({
 }));
 
 import { buildGameSeries, SLOT_MS } from "@/server/services/game-viewer-series";
+import { GET } from "@/app/api/games/[slug]/snapshots/route";
 import GamePage from "./page";
 
 type Props = Record<string, any>;
@@ -121,7 +128,7 @@ describe("game page without a live snapshot", () => {
     const until = new Date("2026-12-14T15:00:00Z");
     expect(loadGameSeries).toHaveBeenCalledWith(expect.anything(), {
       gameId: "bgmi-id",
-      since: new Date(until.getTime() - WEEK_MS),
+      since: new Date(until.getTime() - WEEK_MS + SLOT_MS),
       until,
     });
     const [header] = propsOf(page, components.GameHeader);
@@ -142,6 +149,49 @@ describe("game page without a live snapshot", () => {
       expect(chart.initialData.series.until).toBe(chart.until);
       expect(chart.initialData.summary.peakViewers24h.total).toBe(500);
     }
+  });
+
+  it("shows the figures the 7d API answers, without the expired half hour", async () => {
+    // A reading in every half hour: a high exactly seven days before the
+    // end, which has expired, and one in the first slot inside.
+    const until = Date.parse("2026-12-14T15:00:00Z");
+    const readings = Array.from({ length: 7 * 48 + 1 }, (_, i) => ({
+      platform: "twitch" as const,
+      live: false,
+      at: new Date(until - i * SLOT_MS),
+      viewers: i === 7 * 48 ? 9_000_000 : i === 7 * 48 - 1 ? 700 : 100,
+      channels: 1,
+    }));
+    loadGameSeries.mockImplementation(
+      async (_db: unknown, input: { since: Date; until: Date }) =>
+        buildGameSeries({
+          readings,
+          since: input.since,
+          until: input.until,
+        }),
+    );
+
+    const page = await render();
+    const [header] = propsOf(page, components.GameHeader);
+    const [chart] = propsOf(page, components.GamePlatformChart);
+    const response = await GET(
+      new Request(
+        `http://localhost/api/games/bgmi/snapshots?period=7d&until=${chart!.until}`,
+      ),
+      { params: Promise.resolve({ slug: "bgmi" }) },
+    );
+    const api = await response.json();
+
+    expect(api.data.slots).toHaveLength(336);
+    expect(chart!.initialData.series).toEqual(api.data);
+    expect(chart!.initialData.summary).toEqual(api.meta.summary);
+    expect(header?.game.windowMetrics.peakViewers.total).toBe(
+      api.meta.summary.peakViewers24h.total,
+    );
+    // (700 + 335 * 100) / 336
+    expect(api.meta.summary.avgViewers.total).toBe(102);
+    expect(header?.game.windowMetrics.avgViewers.total).toBe(102);
+    expect(api.meta.summary.peakViewers).toBe(700);
   });
 
   it("has no header figures or chart data when the files are empty too", async () => {

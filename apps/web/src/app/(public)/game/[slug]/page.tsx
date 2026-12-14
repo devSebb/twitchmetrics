@@ -12,6 +12,7 @@ import { loadGameSeries } from "@/server/services/game-series-load";
 import {
   SLOT_MS,
   summarizeGameSeries,
+  windowSince,
   type SeriesFigures,
 } from "@/server/services/game-viewer-series";
 import {
@@ -175,7 +176,7 @@ export default async function GamePage({ params }: PageProps) {
       getGamePlatformMetrics({ gameId: game.id }),
       loadGameSeries(db, {
         gameId: game.id,
-        since: new Date(until.getTime() - WEEK_MS),
+        since: windowSince(until, WEEK_MS),
         until,
       }),
       lastCompleteDay

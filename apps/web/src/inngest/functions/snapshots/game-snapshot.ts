@@ -214,7 +214,7 @@ async function refreshClips(gameId: string, twitchGameId: string) {
   }
 }
 
-async function snapshotTrackedGame(
+export async function snapshotTrackedGame(
   game: TrackedGame,
   catalogById: Map<
     string,
@@ -235,7 +235,19 @@ async function snapshotTrackedGame(
   const catalogEntry = catalogById.get(game.twitchGameId!);
   const nextCoverImageUrl = catalogEntry?.boxArtUrl ?? game.coverImageUrl;
 
-  await prisma.$transaction(async (tx) => {
+  const outcome = await prisma.$transaction(async (tx) => {
+    // Lock first so the next statement sees any publisher we waited for.
+    await tx.$queryRaw`SELECT id FROM "Game" WHERE id = ${game.id}::uuid FOR NO KEY UPDATE`;
+
+    // A newer slot already published for this game. Retrying an older slot
+    // must not overwrite the current counters or children, insert a Twitch
+    // reading backdated to an expired slot, or refresh clips.
+    const newer = await tx.gameViewerSnapshot.findFirst({
+      where: { gameId: game.id, snapshotAt: { gt: slotAt } },
+      select: { id: true },
+    });
+    if (newer) return "stale" as const;
+
     // Kick and YouTube for the same slot: Stream Hatchet's live job runs
     // just before this one, and the last hour covers a run it missed.
     const otherPlatforms = await tx.gamePlatformViewerSnapshot.findMany({
@@ -283,7 +295,7 @@ async function snapshotTrackedGame(
     const recentSnapshots = await tx.gameViewerSnapshot.findMany({
       where: {
         gameId: game.id,
-        snapshotAt: { gte: since7d },
+        snapshotAt: { gt: since7d, lte: slotAt },
       },
       orderBy: { snapshotAt: "asc" },
       select: {
@@ -315,7 +327,10 @@ async function snapshotTrackedGame(
 
     await refreshBroadcastLanguages(tx, game.id, liveStats.streams);
     await refreshTopChannels(tx, game, liveStats.streams, liveStats.snapshotAt);
+    return "published" as const;
   }, GAME_TX_OPTIONS);
+
+  if (outcome === "stale") return { skipped: true as const };
 
   // Clips call the Twitch API, so they stay outside the transaction.
   await refreshClips(game.id, game.twitchGameId!);
@@ -328,6 +343,7 @@ async function snapshotTrackedGame(
   }
 
   return {
+    skipped: false as const,
     truncated: liveStats.truncated,
     viewerCount: liveStats.viewerCount,
     channelCount: liveStats.channelCount,
@@ -384,6 +400,7 @@ export const gameSnapshot = inngest.createFunction(
           processed: 0,
           failed: 0,
           truncated: 0,
+          skipped: 0,
         };
 
         // One step per page keeps each request far below maxDuration; a
@@ -409,6 +426,7 @@ export const gameSnapshot = inngest.createFunction(
               let processed = 0;
               let failed = 0;
               let truncated = 0;
+              let skipped = 0;
 
               for (const batch of chunk(games, SNAPSHOT_BATCH_SIZE)) {
                 const results = await Promise.all(
@@ -435,22 +453,25 @@ export const gameSnapshot = inngest.createFunction(
                 );
 
                 for (const result of results) {
-                  if (result.ok) {
+                  if (!result.ok) {
+                    failed++;
+                  } else if (result.result.skipped) {
+                    skipped++;
+                  } else {
                     processed++;
                     if (result.result.truncated) truncated++;
-                  } else {
-                    failed++;
                   }
                 }
               }
 
-              return { processed, failed, truncated };
+              return { processed, failed, truncated, skipped };
             },
           );
 
           snapshotResults.processed += pageResult.processed;
           snapshotResults.failed += pageResult.failed;
           snapshotResults.truncated += pageResult.truncated;
+          snapshotResults.skipped += pageResult.skipped ?? 0; // Earlier memoized pages lack this count.
         }
 
         log.info(snapshotResults, "Game snapshot completed");
@@ -463,6 +484,7 @@ export const gameSnapshot = inngest.createFunction(
             partialCount: snapshotResults.truncated,
             metadata: {
               totalTracked: snapshotResults.totalTracked,
+              skipped: snapshotResults.skipped,
               slotAt: slotIso,
               pages: Math.ceil(trackedGameIds.length / GAMES_PER_STEP),
             },

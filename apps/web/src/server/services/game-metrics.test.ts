@@ -142,6 +142,131 @@ describe("deriveGameMetrics", () => {
   });
 });
 
+describe.each([
+  {
+    cadence: "hourly samples (after the 2026-12-04 switch)",
+    now: new Date("2026-12-12T13:00:00.000Z"),
+    stepMs: 60 * 60_000,
+    spike: { avgViewers7d: 158, avgLiveChannels: 15, hoursWatched7d: 26_699n },
+    latest: { avgViewers7d: 100, avgLiveChannels: 10, hoursWatched7d: 16_950n },
+    offSlot: {
+      avgViewers7d: 130,
+      avgLiveChannels: 13,
+      hoursWatched7d: 22_100n,
+    },
+  },
+  {
+    cadence: "30-minute samples (before the 2026-12-04 switch)",
+    now: new Date("2026-12-03T13:00:00.000Z"),
+    stepMs: 30 * 60_000,
+    spike: { avgViewers7d: 129, avgLiveChannels: 12, hoursWatched7d: 21_750n },
+    latest: { avgViewers7d: 100, avgLiveChannels: 10, hoursWatched7d: 16_875n },
+    offSlot: {
+      avgViewers7d: 113,
+      avgLiveChannels: 11,
+      hoursWatched7d: 19_100n,
+    },
+  },
+])(
+  "deriveGameMetrics window (now - period, now] with $cadence",
+  ({ now, stepMs, spike, latest, offSlot }) => {
+    const DAY_MS = 24 * 60 * 60_000;
+    const WEEK_MS = 7 * DAY_MS;
+    const sample = (atMs: number, viewers: number, channels: number) => ({
+      snapshotAt: new Date(atMs),
+      totalViewers: viewers,
+      totalChannels: channels,
+    });
+    const constantWeek = () =>
+      Array.from({ length: WEEK_MS / stepMs }, (_, index) =>
+        sample(now.getTime() - index * stepMs, 100, 10),
+      );
+    const constantMetrics = {
+      currentViewers: 100,
+      currentChannels: 10,
+      peakViewers24h: 100,
+      avgViewers7d: 100,
+      avgLiveChannels: 10,
+      hoursWatched7d: 16_800n,
+    };
+
+    it("gives 16,800 watch hours for a constant 100-viewer week", () => {
+      expect(deriveGameMetrics(constantWeek(), now)).toEqual(constantMetrics);
+    });
+
+    it("excludes a sample exactly at now - 7d from the 7d average and hours", () => {
+      const exactly7dAgo = now.getTime() - WEEK_MS;
+      expect(
+        deriveGameMetrics(
+          [sample(exactly7dAgo, 100, 10), ...constantWeek()],
+          now,
+        ),
+      ).toEqual(constantMetrics);
+      expect(
+        deriveGameMetrics(
+          [sample(exactly7dAgo, 50_000, 5_000), ...constantWeek()],
+          now,
+        ),
+      ).toEqual(constantMetrics);
+    });
+
+    it("excludes a spike exactly at now - 24h from the 24h peak but keeps it in the 7d window", () => {
+      const exactly24hAgo = now.getTime() - DAY_MS;
+      const snapshots = constantWeek().map((snapshot) =>
+        snapshot.snapshotAt.getTime() === exactly24hAgo
+          ? sample(exactly24hAgo, 9_999, 999)
+          : snapshot,
+      );
+      expect(
+        snapshots.filter((snapshot) => snapshot.totalViewers === 9_999),
+      ).toHaveLength(1);
+      expect(deriveGameMetrics(snapshots, now)).toEqual({
+        ...constantMetrics,
+        ...spike,
+        peakViewers24h: 100,
+      });
+    });
+
+    it("includes the latest sample exactly at now", () => {
+      const snapshots = constantWeek().map((snapshot) =>
+        snapshot.snapshotAt.getTime() === now.getTime()
+          ? sample(now.getTime(), 250, 25)
+          : snapshot,
+      );
+      expect(deriveGameMetrics(snapshots, now)).toEqual({
+        ...latest,
+        currentViewers: 250,
+        currentChannels: 25,
+        peakViewers24h: 250,
+      });
+    });
+
+    it("excludes samples after now from every output", () => {
+      const future = [
+        sample(now.getTime() + 1, 77_777, 7_777),
+        sample(now.getTime() + stepMs, 88_888, 8_888),
+      ];
+      expect(deriveGameMetrics([...constantWeek(), ...future], now)).toEqual(
+        constantMetrics,
+      );
+      expect(deriveGameMetrics(future, now)).toEqual(
+        deriveGameMetrics([], now),
+      );
+    });
+
+    it("includes and normally weights an off-slot reading just inside the window", () => {
+      const offSlotAt = new Date(now.getTime() - WEEK_MS + 7 * 60_000);
+      expect(offSlotAt.toISOString().slice(11, 16)).toBe("13:07");
+      expect(
+        deriveGameMetrics(
+          [sample(offSlotAt.getTime(), 6_000, 600), ...constantWeek()],
+          now,
+        ),
+      ).toEqual({ ...constantMetrics, ...offSlot });
+    });
+  },
+);
+
 describe("intervalWeights", () => {
   it("lets an hourly reading from 2026-12-05 stand for its hour", () => {
     const at = (iso: string) => ({ snapshotAt: new Date(iso) });
@@ -196,7 +321,7 @@ describe("summarizeViewerSeries", () => {
 
   it("prints the header's 24h peak for the last 24h", () => {
     const day = week.filter(
-      (point) => point.snapshotAt.getTime() >= until.getTime() - 86_400_000,
+      (point) => point.snapshotAt.getTime() > until.getTime() - 86_400_000,
     );
     expect(summarizeViewerSeries(day).peak).toBe(
       deriveGameMetrics(week, until).peakViewers24h,

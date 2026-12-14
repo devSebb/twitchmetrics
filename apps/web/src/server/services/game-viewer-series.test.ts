@@ -372,14 +372,134 @@ describe("windowSince", () => {
     ).toBe("2026-12-13T15:30:00.000Z");
   });
 
-  it("leaves the 7d and 30d windows as they were", () => {
+  it("starts the 7d and 30d windows one slot after the end minus the period", () => {
     for (const until of ["2026-12-14T15:00:00Z", "2026-12-14T15:07:00Z"]) {
       for (const days of [7, 30]) {
         expect(windowSince(new Date(until), days * DAY_MS).getTime()).toBe(
-          Date.parse(until) - days * DAY_MS,
+          Date.parse(until) - days * DAY_MS + SLOT_MS,
         );
       }
     }
+  });
+
+  // QA: a period's window held one half hour more than the period. The value
+  // at `expired` must count nowhere; the first and last slots must count.
+  const periods = [
+    {
+      name: "24h",
+      days: 1,
+      count: 48,
+      expired: "2026-11-11T23:30:00.000Z",
+      first: "2026-11-12T00:00:00.000Z",
+      average: 127, // (700 + 800 + 46 * 100) / 48
+    },
+    {
+      name: "7d",
+      days: 7,
+      count: 336,
+      expired: "2026-11-05T23:30:00.000Z",
+      first: "2026-11-06T00:00:00.000Z",
+      average: 104, // (700 + 800 + 334 * 100) / 336
+    },
+    {
+      name: "30d",
+      days: 30,
+      count: 1_440,
+      expired: "2026-10-13T23:30:00.000Z",
+      first: "2026-10-14T00:00:00.000Z",
+      average: 101, // (700 + 800 + 1438 * 100) / 1440
+    },
+  ];
+  const ends = ["2026-11-12T23:30:00.000Z", "2026-11-12T23:37:00.000Z"];
+  const last = "2026-11-12T23:30:00.000Z";
+
+  describe.each(periods)("a $name window", (period) => {
+    it.each(ends)("holds exactly its period's slots, ending %s", (end) => {
+      const until = new Date(end);
+      const readings: SeriesReading[] = [];
+      for (
+        let time = Date.parse(period.expired) - 4 * SLOT_MS;
+        time <= Date.parse(last);
+        time += SLOT_MS
+      ) {
+        const iso = new Date(time).toISOString();
+        readings.push({
+          platform: "twitch",
+          live: false,
+          at: new Date(time),
+          viewers:
+            iso === period.expired
+              ? 9_000_000
+              : iso === period.first
+                ? 700
+                : iso === last
+                  ? 800
+                  : 100,
+          channels: 1,
+        });
+      }
+
+      const series = buildGameSeries({
+        readings,
+        since: windowSince(until, period.days * DAY_MS),
+        until,
+      });
+      const summary = summarizeGameSeries(series);
+
+      expect(series.slots).toHaveLength(period.count);
+      expect(series.slots[0]).toBe(period.first);
+      expect(series.slots.at(-1)).toBe(last);
+      expect(series.viewers.twitch?.[0]).toBe(700);
+      expect(series.viewers.twitch?.at(-1)).toBe(800);
+      expect(summary.peakViewers).toBe(800);
+      expect(summary.avgViewers.total).toBe(period.average);
+    });
+
+    it("leaves the expired slot of the per-minute file out", () => {
+      const until = new Date(last);
+      const fileSlot = (viewers: number): GameFileSlot => ({
+        viewers,
+        channels: 1,
+        peak: viewers,
+        liveMinutes: 30,
+      });
+      // The file alone, with no reading of ours: the two edges of the window
+      // and the slot before it.
+      const values: [string, number][] = [
+        [period.expired, 9_000_000],
+        [period.first, 700],
+        [last, 800],
+      ];
+      const series = trimGameSeries(
+        applyGameFile(
+          buildGameGrid({
+            readings: [],
+            since: windowSince(until, period.days * DAY_MS),
+            until,
+          }),
+          {
+            platforms: {
+              twitch: new Map(
+                values.map(([iso, value]) => [
+                  Date.parse(iso),
+                  fileSlot(value),
+                ]),
+              ),
+            },
+            peakTotals: new Map(
+              values.map(([iso, value]) => [Date.parse(iso), value]),
+            ),
+          },
+        ),
+      );
+      const summary = summarizeGameSeries(series);
+
+      expect(series.slots).toHaveLength(period.count);
+      expect(series.slots[0]).toBe(period.first);
+      expect(series.slots.at(-1)).toBe(last);
+      expect(summary.peakViewers).toBe(800);
+      expect(summary.avgViewers.total).toBe(750);
+    });
   });
 });
 

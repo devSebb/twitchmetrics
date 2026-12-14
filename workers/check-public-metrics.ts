@@ -161,23 +161,50 @@ async function gameChecks(ctx: Ctx, slug: string) {
     });
     return { series, summary: s.summarizeGameSeries(series) };
   };
-  // The header's series as the page loads it, then the chart's per period
-  // as the snapshots route loads it (windowSince).
-  const header = await load(new Date(until.getTime() - WEEK_MS));
+  // One series for the page's header and the 7d chart (week) and one 24h
+  // series, both loaded through windowSince.
   const week = await load(s.windowSince(until, WEEK_MS));
   const day = await load(s.windowSince(until, DAY_MS));
-  if (header.series.slots.length === 0) {
+  const mismatches = [
+    { label: "24h", ms: DAY_MS, expected: 48 },
+    { label: "7d", ms: WEEK_MS, expected: 336 },
+    { label: "30d", ms: 30 * DAY_MS, expected: 1440 },
+  ].flatMap(({ label, ms, expected }) => {
+    const grid = s.buildGameGrid({
+      readings: [],
+      since: s.windowSince(until, ms),
+      until,
+    }).slots.length;
+    return grid === expected
+      ? []
+      : [`${label} grid ${grid}, expected ${expected}`];
+  });
+  for (const [label, n, max] of [
+    ["24h", day.series.slots.length, 48],
+    ["7d", week.series.slots.length, 336],
+  ] as const) {
+    if (n > max) mismatches.push(`${label} series ${n}, expected <= ${max}`);
+  }
+  add(
+    "window_slots",
+    mismatches.length === 0
+      ? { status: "ok", detail: "windows 48/336/1440 slots" }
+      : { status: "fail", detail: mismatches.join("; ") },
+  );
+  if (week.series.slots.length === 0) {
     const window = `the 7 days to ${until.toISOString()}`;
     add("header_chart", skipped(`no reading in ${window}: no figures shown`));
   } else {
-    const shown = header.summary;
-    const chart7d = week.summary;
+    // Compare the header's last day with the standalone 24h chart. The page
+    // test compares the header's 7d averages with the snapshots route.
     add(
       "header_chart",
       parity.equalFigures([
-        ["7d avg viewers", shown.avgViewers.total, chart7d.avgViewers.total],
-        ["7d avg channels", shown.avgChannels.total, chart7d.avgChannels.total],
-        ["24h peak", shown.peakViewers24h.total, day.summary.peakViewers],
+        [
+          "24h peak",
+          week.summary.peakViewers24h.total,
+          day.summary.peakViewers,
+        ],
       ]),
     );
     add("peak_avg_7d", parity.peakOverAverage(week.summary, week.series));
