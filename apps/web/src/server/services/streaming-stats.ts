@@ -240,9 +240,9 @@ export type SessionSpan = {
   streamEndsAt: Date;
   /**
    * Stream Hatchet platform code ("twitch", "kick", "yt"). Decides how a
-   * long stream is cut into BI's sessions (see biSessions) and whether its
-   * sightings count once in the average (averageSessionAirtime); a span
-   * without one is treated the YouTube way.
+   * long stream is cut into BI's sessions (biSessions) and how a cut
+   * session is measured (sessionDurationMs); a span without one is treated
+   * the YouTube way.
    */
   platform?: string;
   /**
@@ -250,12 +250,14 @@ export type SessionSpan = {
    * without one are taken as one channel per platform.
    */
   platformUserId?: string | null;
-  /** Video id: on YouTube, what makes the daily sightings one stream. */
+  /**
+   * Video id of the stored stream. Not read by the session math: sessions
+   * are told apart by channel, begin and end.
+   */
   platformVideoId?: string | null;
   /**
-   * The feed's own airtime for the stored stream. Used when the stream is
-   * one session: Twitch's runs 2 min under end - start (hasanabi's 12 h
-   * blocks: 714 of 716), and BI averages it.
+   * The feed's own airtime for the stored stream: the duration of a stream
+   * that is one session, when positive (sessionDurationMs).
    */
   airtimeMinutes?: number | null;
 };
@@ -264,7 +266,7 @@ export type SessionAverage = {
   /** BI's "Total Sessions": the sessions that touch the window. */
   sessions: number;
   /** BI's "Average Session Airtime", in seconds. */
-  meanSeconds: number;
+  meanSeconds: number | null;
 };
 
 /** Stream Hatchet reports a stream that is still live over its last 3 days. */
@@ -356,35 +358,65 @@ function isYouTubeCode(platform: string | undefined): boolean {
 }
 
 /**
+ * The duration BI measures for one session biSessions made of `span`, in
+ * ms, or null when there is no valid measurement (a negative one). The one
+ * decision the Avg Airtime tile and the Recent Streams list share.
+ * - `whole` (the stream is one session), by the feed's airtime: positive,
+ *   that airtime; absent, the elapsed time; zero, 0 (not the elapsed time).
+ * - Cut, Twitch: elapsed minus 2 min, never below 1 min: a tail of 1 to
+ *   3 min measures 1 min, one shorter keeps its elapsed time.
+ * - Cut, Kick: elapsed.
+ * - Cut, YouTube or no platform: elapsed minus 1 min on a part that ends at
+ *   a midnight cut, before the stream's end (the sighting runs to 23:59);
+ *   elapsed on the part that ends with the stream. A part no longer than
+ *   the minute keeps its elapsed time.
+ */
+export function sessionDurationMs(
+  span: SessionSpan,
+  [begin, end]: [number, number],
+  whole: boolean,
+): number | null {
+  const elapsed = end - begin;
+  let ms: number;
+  if (whole) {
+    ms =
+      span.airtimeMinutes == null ? elapsed : span.airtimeMinutes * MINUTE_MS;
+  } else if (span.platform === "twitch") {
+    ms = elapsed - Math.min(2 * MINUTE_MS, Math.max(0, elapsed - MINUTE_MS));
+  } else {
+    const deducted =
+      isYouTubeCode(span.platform) && end < span.streamEndsAt.getTime()
+        ? MINUTE_MS
+        : 0;
+    ms = elapsed > deducted ? elapsed - deducted : elapsed;
+  }
+  return ms >= 0 ? ms : null;
+}
+
+/**
  * Stream Hatchet BI's "Total Sessions" and "Average Session Airtime" for a
- * window, from the stored streams. Worked out against BI's Viewership tab
- * for 100 creators on 6 Nov - 5 Dec 2026 (UTC), with Stream Hatchet's raw
- * daily files for the same days: sessions 100 of 100 exact, average 81 of
- * 100 within 5 % (75 with the rule before).
+ * window, from the stored streams.
  *
- * Sessions, per channel: every session biSessions makes of a stream (one
- * per export it appeared in) that touches the window, whole even where it
- * crosses the window's edge, and sessions with the same begin and end
- * counted once. Many YouTube channels run streams side by side with the
- * same times: Lofi Girl's 23 24/7 streams are one session a day in BI (42
- * in 30 days with its 10 Twitch blocks and 2 other streams, we had 702),
- * Al Jazeera Arabic's 3 are 30 (we had 90), GMA's short twins 450 (467).
+ * Sessions, per channel (platform and channel id, yt and ytg being one
+ * YouTube channel): every session biSessions makes of a stream that touches
+ * the window, whole even where it crosses the window's edge; sessions with
+ * the same begin and end count once, so a channel's 24/7 streams running
+ * side by side are one session a day.
  *
- * Average, per channel, over its streams rather than its sessions: a
- * YouTube stream counts once, at its newest sighting in the window, however
- * many daily sessions it makes; streams with the same times once; a Twitch
- * or Kick session is a stream of its own (their pieces do not overlap). The
- * creator's figure is the channels' averages weighted by their sessions.
- * On a channel that is only a 24/7 stream nothing changes (A24, Al Arabiya:
- * 30 x 71h59m), but where it runs beside other streams BI's average is far
- * below the mean of the sessions: C5N = (4,319 + 226 + 373) / 3 = 27h19m
- * (BI 27h19m, the session mean was 67h48m); Telewizja Republika
- * (4,319 + 13 streams) / 14 = 19h58m (BI 19h58m); Bluey 8h10m (BI 8h10m);
- * Lofi Girl 10 Twitch blocks of 4,319 plus YouTube's 32 sessions at 1,743
- * = 39h16m (BI 39h16m). TheBurntPeanut's 24/7 YouTube channel is a channel
- * of its own, so its 30 sightings keep their 72 h (BI 116 / 31h03m).
+ * Average, per channel: the mean of its distinct measured durations
+ * (sessionDurationMs), a duration counting once however many sessions have
+ * it. A 24/7 stream beside two short ones averages (4,319 + 226 + 373) / 3
+ * min. The sessions and the durations are separate sets: one session
+ * measured 59 and 60 min is one session of mean 59.5 min. A session with
+ * no valid measurement counts, but not in the mean. A point sighting
+ * (begin = end) is a session of its airtime when that is positive and it
+ * begins in the window.
  *
- * Returns null when no session touches the window: BI shows no average.
+ * The creator's figure is the channels' means weighted by their session
+ * counts; nothing is deduplicated across channels.
+ *
+ * Returns null when no session touches the window. With sessions but no
+ * valid measurements, only the mean is null.
  */
 export function averageSessionAirtime(
   spans: SessionSpan[],
@@ -392,50 +424,59 @@ export function averageSessionAirtime(
 ): SessionAverage | null {
   const startMs = window.start.getTime();
   const endMs = window.end.getTime();
-  type Channel = {
-    /** begin|end -> nothing; BI's sessions. */
-    sessions: Set<string>;
-    /** begin|end -> airtime ms; the streams the average runs over. */
-    streams: Map<string, number>;
-  };
-  const channels = new Map<string, Channel>();
+  /** Per channel: its sessions (begin|end) and its measured ms, apart. */
+  const channels = new Map<
+    string,
+    { sessions: Set<string>; durations: Set<number> }
+  >();
   for (const span of spans) {
     const all = biSessions(span);
-    const parts = all.filter(
-      ([begin, end]) => end > begin && end > startMs && begin < endMs,
-    );
+    const whole = all.length === 1;
+    const parts = all.filter((part) => {
+      const [begin, end] = part;
+      if (end > begin) return end > startMs && begin < endMs;
+      return (
+        end === begin &&
+        begin >= startMs &&
+        begin < endMs &&
+        (sessionDurationMs(span, part, whole) ?? 0) > 0
+      );
+    });
     if (parts.length === 0) continue;
-    const key = `${span.platform ?? ""}|${span.platformUserId ?? ""}`;
+    const platform = span.platform === "ytg" ? "yt" : (span.platform ?? "");
+    const key = `${platform}|${span.platformUserId ?? ""}`;
     let channel = channels.get(key);
     if (!channel) {
-      channel = { sessions: new Set(), streams: new Map() };
+      channel = { sessions: new Set(), durations: new Set() };
       channels.set(key, channel);
     }
-    const whole = all.length === 1;
-    const airtimeMs = ([begin, end]: [number, number]) =>
-      whole && span.airtimeMinutes != null && span.airtimeMinutes > 0
-        ? span.airtimeMinutes * MINUTE_MS
-        : end - begin;
-    for (const part of parts) channel.sessions.add(`${part[0]}|${part[1]}`);
-    const counted = isYouTubeCode(span.platform)
-      ? [parts[parts.length - 1]!]
-      : parts;
-    for (const part of counted) {
-      channel.streams.set(`${part[0]}|${part[1]}`, airtimeMs(part));
+    for (const part of parts) {
+      channel.sessions.add(`${part[0]}|${part[1]}`);
+      const ms = sessionDurationMs(span, part, whole);
+      if (ms !== null) channel.durations.add(ms);
     }
   }
   let sessions = 0;
+  let weightedSessions = 0;
   let weightedMs = 0;
-  for (const channel of channels.values()) {
-    const durations = [...channel.streams.values()];
-    const meanMs = durations.reduce((sum, d) => sum + d, 0) / durations.length;
+  // In key and value order: the float sums must not depend on the order of
+  // the spans.
+  for (const key of [...channels.keys()].sort()) {
+    const channel = channels.get(key)!;
     sessions += channel.sessions.size;
+    if (channel.durations.size === 0) continue;
+    const meanMs =
+      [...channel.durations]
+        .sort((a, b) => a - b)
+        .reduce((sum, d) => sum + d, 0) / channel.durations.size;
+    weightedSessions += channel.sessions.size;
     weightedMs += channel.sessions.size * meanMs;
   }
   if (sessions === 0) return null;
+  if (weightedSessions === 0) return { sessions, meanSeconds: null };
   return {
     sessions,
-    meanSeconds: Math.round(weightedMs / sessions / 1000),
+    meanSeconds: Math.round(weightedMs / weightedSessions / 1000),
   };
 }
 

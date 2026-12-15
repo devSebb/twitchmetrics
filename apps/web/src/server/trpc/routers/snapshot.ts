@@ -17,6 +17,7 @@ import {
   RECENT_LIVE_DAYS,
   withRecentLiveTotals,
   extractSnapshotViewerStats,
+  sessionDurationMs,
   type ShRollupTotals,
   type VodAirtime,
 } from "@/server/services/streaming-stats";
@@ -383,28 +384,31 @@ export const snapshotRouter = router({
       );
 
       // Each stored stream as the sessions BI's Sessions tab lists for it
-      // (biSessions, the same cut the Avg Airtime tile uses): a stream over
-      // 73 h is a 72 h session per day on YouTube (each export's sighting),
-      // and Twitch and Kick are cut where each export closed the stream. A
-      // YouTube sighting shows that export's own average and peak (sightingsByDay); without
-      // one, the stream's average, and its peak only on the session that
-      // holds the peak moment.
+      // (biSessions, the same cut the Avg Airtime tile uses): a YouTube
+      // stream over 73 h is one session per export day, reaching back up to
+      // 72 h (that export's sighting), and a Twitch or Kick stream is cut at
+      // 00:01 on the third UTC midnight after the day it began. A stream
+      // that is one session shows the feed's airtime, a cut session its
+      // measured duration (sessionDurationMs). A YouTube sighting shows that
+      // export's own average and peak (sightingsByDay); without one, the
+      // stream's average, and its peak only on the session that holds the
+      // peak moment.
       //
       // One YouTube channel can run many 24/7 streams at once (lofigirl: 23
       // in 30 days), and BI lists the channel's day as one session with the
       // streams added (lofigirl 30 days: 43 sessions in BI, 2026-12-03; BI's
       // YouTube hours and peak are the sum of the streams, QA 2026-11-30).
-      // Cut per stream, that day was 23 rows here; they are one row now.
-      const youtubeDays = new Map<string, ChannelStreamSession>();
+      // So a channel's cut sessions that end on the same day are one row.
+      // Per row, the latest measured end of its sessions.
+      const youtubeDays = new Map<
+        string,
+        { row: ChannelStreamSession; measuredEndMs: number }
+      >();
       const shRows = streamHatchetSessions.flatMap(
         (fact): ChannelStreamSession[] => {
           const platform = internalPlatformForStreamHatchet(fact.platform);
           if (!platform) return [];
-          const parts = biSessions({
-            streamBeginsAt: fact.streamBeginsAt,
-            streamEndsAt: fact.streamEndsAt,
-            platform: fact.platform,
-          });
+          const parts = biSessions(fact);
           const whole = parts.length === 1;
           const peakAt = fact.peakViewersAt?.getTime() ?? null;
           return parts.flatMap(([begin, end]): ChannelStreamSession[] => {
@@ -418,17 +422,30 @@ export const snapshotRouter = router({
             const avgViewers = Math.round(sighting?.[0] ?? fact.averageViewers);
             const peakViewers =
               sighting?.[1] ?? (holdsPeak ? fact.peakViewers : null);
+            // The tile's decision (sessionDurationMs) with the feed's
+            // airtime; no valid measurement shows as 0, never negative.
+            const measuredMs =
+              sessionDurationMs(fact, [begin, end], whole) ?? 0;
             const dayKey = `${fact.platformUserId}|${day}`;
-            const sameDay =
+            const youtubeDay =
               !whole && platform === "youtube"
                 ? youtubeDays.get(dayKey)
                 : undefined;
-            if (sameDay) {
+            if (youtubeDay) {
+              const sameDay = youtubeDay.row;
               const startMs = Math.min(Date.parse(sameDay.startedAt), begin);
               const endMs = Math.max(Date.parse(sameDay.endedAt), end);
               sameDay.startedAt = new Date(startMs).toISOString();
               sameDay.endedAt = new Date(endMs).toISOString();
-              sameDay.durationMinutes = Math.round((endMs - startMs) / 60_000);
+              // From the earliest start to the latest measured end, so a
+              // merged row that ends at a midnight cut runs to 23:59.
+              youtubeDay.measuredEndMs = Math.max(
+                youtubeDay.measuredEndMs,
+                begin + measuredMs,
+              );
+              sameDay.durationMinutes = Math.round(
+                (youtubeDay.measuredEndMs - startMs) / 60_000,
+              );
               if (avgViewers > (sameDay.avgViewers ?? 0)) {
                 sameDay.game = fact.primaryGameName;
                 sameDay.title = fact.sessionTitle;
@@ -446,9 +463,7 @@ export const snapshotRouter = router({
               platform,
               source: "streamhatchet",
               game: fact.primaryGameName,
-              durationMinutes: whole
-                ? fact.airtimeMinutes
-                : Math.round((end - begin) / 60_000),
+              durationMinutes: Math.round(measuredMs / 60_000),
               avgViewers,
               peakViewers,
               viewerData: "measured",
@@ -458,7 +473,12 @@ export const snapshotRouter = router({
               url: null,
               language: null,
             };
-            if (!whole && platform === "youtube") youtubeDays.set(dayKey, row);
+            if (!whole && platform === "youtube") {
+              youtubeDays.set(dayKey, {
+                row,
+                measuredEndMs: begin + measuredMs,
+              });
+            }
             return [row];
           });
         },

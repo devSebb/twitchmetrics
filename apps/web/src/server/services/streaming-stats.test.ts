@@ -12,6 +12,7 @@ import {
   extractSnapshotViewerStats,
   RECENT_LIVE_DAYS,
   rollupWindowStart,
+  sessionDurationMs,
   viewerMetricsFromExtended,
   vodIntervalsByDay,
   withRecentLiveTotals,
@@ -374,8 +375,8 @@ describe("averageSessionAirtime", () => {
   it("counts a 24/7 stream as one 72 h session per day, like BI", () => {
     // Live since April and still live after the window. The sessions of
     // 6 to 12 Nov end inside it, and those of 13 and 14 Nov began inside it
-    // (11 and 12 Nov): nine. A YouTube stream is averaged once, at its
-    // newest session (12-14 Nov, a minute short of 72 h).
+    // (11 and 12 Nov): nine, all of the same airtime (a minute short of
+    // 72 h, the sightings ending at 23:59).
     const result = averageSessionAirtime(
       [span("2026-04-08T00:00:00Z", "2026-11-14T23:59:00Z")],
       week,
@@ -385,18 +386,22 @@ describe("averageSessionAirtime", () => {
 
   it("starts a long YouTube stream's sessions at its first export, two days in", () => {
     // Began 8 Nov 12:00, ended 12 Nov 06:00 (90 h). The raw files show such
-    // a stream first on its third day (HotSpanish Vlogs, 2026-11-12): 60 h
-    // (8 Nov 12:00 - 11 Nov), 72 h (9-11 Nov), 54 h (10 Nov - its end).
+    // a stream first on its third day (HotSpanish Vlogs, 2026-11-12). Rolling
+    // sightings end at 23:59: 3,599 min (8 Nov 12:00 - 10 Nov), 4,319
+    // (9-11 Nov), then 3,240 to its real end (10 - 12 Nov 06:00).
     const result = averageSessionAirtime(
       [span("2026-11-08T12:00:00Z", "2026-11-12T06:00:00Z")],
       week,
     );
-    expect(result).toEqual({ sessions: 3, meanSeconds: 54 * 3600 });
+    expect(result).toEqual({
+      sessions: 3,
+      meanSeconds: Math.round(((3599 + 4319 + 3240) * 60) / 3),
+    });
   });
 
   // BI Viewership tab, 6 Nov - 5 Dec 2026, against Stream Hatchet's raw
   // daily files: a channel's own 24/7 stream next to its other streams.
-  it("averages a YouTube stream once next to the channel's other streams (C5N)", () => {
+  it("averages a repeated 24/7 airtime once next to other streams (C5N)", () => {
     const month = completeDayWindow(30, new Date("2026-12-05T00:00:00Z"));
     const c5n = { platform: "yt", platformUserId: "UCFgk2Q2mVO1BklRQhSv6p0w" };
     const result = averageSessionAirtime(
@@ -477,6 +482,198 @@ describe("averageSessionAirtime", () => {
     });
   });
 
+  // BI control: Gaules, 7D (7-13 Dec 2026 UTC). Airtimes are the real ones;
+  // the start times of the whole sessions are made up.
+  it("matches BI's session average across three platforms (Gaules)", () => {
+    const gaulesWeek = completeDayWindow(7, new Date("2026-12-13T00:00:00Z"));
+    const recorded = (
+      platform: string,
+      start: string,
+      airtimeMinutes: number,
+      boundsMinutes = airtimeMinutes,
+    ) => ({
+      ...span(
+        start,
+        new Date(Date.parse(start) + boundsMinutes * 60_000).toISOString(),
+      ),
+      platform,
+      platformUserId: `gaules-${platform}`,
+      airtimeMinutes,
+    });
+    const twitch = [
+      recorded("twitch", "2026-12-04T00:00:00Z", 4319, 4321),
+      recorded("twitch", "2026-12-07T00:00:00Z", 4319, 4321),
+      recorded("twitch", "2026-12-10T00:00:00Z", 4123, 4125),
+    ];
+    const kick = [
+      recorded("kick", "2026-12-07T00:00:00Z", 3353),
+      recorded("kick", "2026-12-10T00:00:00Z", 3221),
+    ];
+    const youtube = [
+      // Live since July: 4 rolling sessions of 4,319 min and one of 3,615.
+      {
+        ...span("2026-07-01T00:00:00Z", "2026-12-11T12:15:00Z"),
+        platform: "yt",
+        platformUserId: "gaules-yt",
+      },
+      ...[49, 368, 382, 55, 488, 396, 51, 369, 13, 409].map((minutes, i) =>
+        recorded(
+          "yt",
+          `2026-12-${String(7 + (i % 7)).padStart(2, "0")}T${10 + i}:00:00Z`,
+          minutes,
+        ),
+      ),
+    ];
+
+    // BI: Twitch 70h21, Kick 54h47, YouTube 14h36.
+    expect(averageSessionAirtime(twitch, gaulesWeek)).toEqual({
+      sessions: 3,
+      meanSeconds: 4221 * 60,
+    });
+    expect(averageSessionAirtime(kick, gaulesWeek)).toEqual({
+      sessions: 2,
+      meanSeconds: 3287 * 60,
+    });
+    expect(averageSessionAirtime(youtube, gaulesWeek)).toEqual({
+      sessions: 15,
+      meanSeconds: 52_570,
+    });
+    // All channels: 97,138.5 s, shown by the UI (floored) as BI's 26h58.
+    expect(
+      averageSessionAirtime([...twitch, ...kick, ...youtube], gaulesWeek),
+    ).toEqual({ sessions: 20, meanSeconds: 97_139 });
+  });
+
+  it("counts an airtime repeated at different times once per channel", () => {
+    const on = (platformUserId: string, day: number, minutes: number) => ({
+      ...span(
+        `2026-11-0${day}T10:00:00Z`,
+        new Date(Date.UTC(2026, 10, day, 10, minutes)).toISOString(),
+      ),
+      platform: "twitch",
+      platformUserId,
+    });
+    const result = averageSessionAirtime(
+      [on("a", 7, 100), on("a", 8, 100), on("a", 9, 40), on("b", 7, 100)],
+      week,
+    );
+    // a: three sessions at (100 + 40) / 2; b keeps its own 100.
+    expect(result).toEqual({
+      sessions: 4,
+      meanSeconds: Math.round(((3 * 70 + 100) * 60) / 4),
+    });
+  });
+
+  it("counts an interval repeated on one channel as one session", () => {
+    const stream = (platformVideoId: string, begin: string, end: string) => ({
+      ...span(begin, end),
+      platform: "yt",
+      platformUserId: "a",
+      platformVideoId,
+    });
+    const result = averageSessionAirtime(
+      [
+        stream("x", "2026-11-08T10:00:00Z", "2026-11-08T11:00:00Z"),
+        stream("y", "2026-11-08T10:00:00Z", "2026-11-08T11:00:00Z"),
+        stream("z", "2026-11-09T10:00:00Z", "2026-11-09T13:00:00Z"),
+      ],
+      week,
+    );
+    expect(result).toEqual({ sessions: 2, meanSeconds: 120 * 60 });
+  });
+
+  // Stream Hatchet's feed records a sub-minute session with begin = end and
+  // one minute of airtime; BI counts it.
+  const kickSession = (
+    begin: string,
+    airtimeMinutes: number | null,
+    elapsedMinutes = airtimeMinutes ?? 0,
+    platformUserId = "gaules-kick",
+  ) => ({
+    ...span(
+      begin,
+      new Date(Date.parse(begin) + elapsedMinutes * 60_000).toISOString(),
+    ),
+    platform: "kick",
+    platformUserId,
+    airtimeMinutes,
+  });
+  const oct28 = completeDayWindow(1, new Date("2026-10-28T00:00:00Z"));
+
+  it("counts sessions with airtime but no elapsed time (Gaules Kick, 28 Oct)", () => {
+    // BI's and the feed's 17 durations; only the zero-elapsed times are real.
+    const at = (time: string, minutes: number, elapsed?: number) =>
+      kickSession(`2026-10-28T${time}:00Z`, minutes, elapsed);
+    const result = averageSessionAirtime(
+      [
+        kickSession("2026-10-27T00:00:00Z", 3128),
+        at("03:00", 13),
+        at("04:44", 1, 0),
+        at("04:50", 4),
+        at("05:20", 1, 0),
+        at("06:00", 96),
+        at("08:00", 69),
+        at("09:30", 12),
+        at("10:00", 40),
+        at("10:45", 2),
+        at("11:00", 4),
+        at("11:10", 5),
+        at("11:29", 1, 0),
+        at("11:40", 3),
+        at("12:00", 34),
+        at("13:00", 8),
+        at("14:00", 1802),
+      ],
+      oct28,
+    );
+    // 14 distinct airtimes summing to 5,217 min: BI's 6h12.
+    expect(result).toEqual({
+      sessions: 17,
+      meanSeconds: Math.round((5217 * 60) / 14),
+    });
+  });
+
+  it("counts a zero-elapsed session on the window's first instant, not on its end", () => {
+    expect(
+      averageSessionAirtime(
+        [
+          kickSession("2026-10-28T00:00:00Z", 1, 0),
+          kickSession("2026-10-29T00:00:00Z", 7, 0),
+        ],
+        oct28,
+      ),
+    ).toEqual({ sessions: 1, meanSeconds: 60 });
+  });
+
+  it("ignores empty spans without airtime and reversed spans", () => {
+    const noon = "2026-10-28T12:00:00Z";
+    expect(
+      averageSessionAirtime(
+        [
+          kickSession(noon, null, 0),
+          kickSession(noon, 0, 0),
+          { ...span(noon, noon), platform: "kick" }, // no airtime field
+          kickSession(noon, 5, -5),
+        ],
+        oct28,
+      ),
+    ).toBeNull();
+  });
+
+  it("counts a repeated zero-elapsed session once per channel", () => {
+    const noon = "2026-10-28T12:00:00Z";
+    expect(
+      averageSessionAirtime(
+        [
+          kickSession(noon, 1, 0),
+          kickSession(noon, 1, 0),
+          kickSession(noon, 1, 0, "other"),
+        ],
+        oct28,
+      ),
+    ).toEqual({ sessions: 2, meanSeconds: 60 });
+  });
+
   it("uses the feed's airtime for a stream that is one session", () => {
     // Twitch's airtime runs 2 min under end - start (hasanabi's 12 h blocks).
     const result = averageSessionAirtime(
@@ -505,7 +702,11 @@ describe("averageSessionAirtime", () => {
   // start: 10:34 -> 21 Nov 00:01 and 00:02 -> 22 Nov 23:49.
   it("cuts a Twitch or Kick stream where the export closed it", () => {
     const month = completeDayWindow(30, new Date("2026-12-02T00:00:00Z"));
-    for (const platform of ["twitch", "kick"]) {
+    // Reconstructed Twitch pieces run 2 min under their bounds; Kick's don't.
+    for (const [platform, first, second] of [
+      ["twitch", 3685, 2865],
+      ["kick", 3687, 2867],
+    ] as const) {
       const result = averageSessionAirtime(
         [
           {
@@ -517,7 +718,7 @@ describe("averageSessionAirtime", () => {
       );
       expect(result).toEqual({
         sessions: 2,
-        meanSeconds: Math.round(((3687 + 2867) * 60) / 2),
+        meanSeconds: Math.round(((first + second) * 60) / 2),
       });
     }
   });
@@ -537,7 +738,7 @@ describe("averageSessionAirtime", () => {
     );
     expect(result).toEqual({
       sessions: 2,
-      meanSeconds: Math.round(((3539 + 535) * 60) / 2),
+      meanSeconds: Math.round(((3537 + 533) * 60) / 2),
     });
   });
 
@@ -588,6 +789,162 @@ describe("averageSessionAirtime", () => {
         week,
       ),
     ).toBeNull();
+  });
+
+  const measured = (
+    platformUserId: string,
+    begin: string,
+    end: string,
+    airtimeMinutes: number,
+    platform = "twitch",
+  ) => ({ ...span(begin, end), platform, platformUserId, airtimeMinutes });
+
+  it("counts one session measured 59 and 60 min once, at their mean, in any order", () => {
+    const at = (minutes: number) =>
+      measured("a", "2026-11-08T10:00:00Z", "2026-11-08T11:00:00Z", minutes);
+    const expected = { sessions: 1, meanSeconds: 59.5 * 60 };
+    expect(averageSessionAirtime([at(59), at(60)], week)).toEqual(expected);
+    expect(averageSessionAirtime([at(60), at(59)], week)).toEqual(expected);
+  });
+
+  it("keeps each channel's sessions and durations to itself", () => {
+    const result = averageSessionAirtime(
+      [
+        measured("a", "2026-11-08T10:00:00Z", "2026-11-08T11:00:00Z", 59),
+        measured("a", "2026-11-08T10:00:00Z", "2026-11-08T11:00:00Z", 60),
+        measured("b", "2026-11-08T10:00:00Z", "2026-11-08T11:00:00Z", 30),
+        measured("b", "2026-11-09T10:00:00Z", "2026-11-09T10:30:00Z", 30),
+      ],
+      week,
+    );
+    // a: 1 session of 59.5 min, b: 2 of 30. Merged: 2 of (59 + 60 + 30) / 3.
+    expect(result).toEqual({
+      sessions: 3,
+      meanSeconds: Math.round(((59.5 + 2 * 30) * 60) / 3),
+    });
+  });
+
+  it("takes yt and ytg as one YouTube channel, and no other platform with it", () => {
+    const on = (platform: string) =>
+      measured(
+        "UC-1",
+        "2026-11-08T10:00:00Z",
+        "2026-11-08T11:00:00Z",
+        60,
+        platform,
+      );
+    expect(
+      averageSessionAirtime(
+        [on("yt"), on("ytg"), on("twitch"), on("kick")],
+        week,
+      ),
+    ).toEqual({ sessions: 3, meanSeconds: 3600 });
+  });
+
+  it("leaves a negative airtime out of the mean, never below zero", () => {
+    expect(
+      averageSessionAirtime(
+        [
+          measured("k", "2026-11-08T10:00:00Z", "2026-11-08T11:00:00Z", -5),
+          measured("k", "2026-11-09T10:00:00Z", "2026-11-09T10:40:00Z", 40),
+        ],
+        week,
+      ),
+    ).toEqual({ sessions: 2, meanSeconds: 40 * 60 });
+  });
+
+  it("counts a point sighting only with a positive measured airtime", () => {
+    const at = (time: string, airtime: number | null) =>
+      kickSession(`2026-10-28T${time}:00Z`, airtime, 0);
+    expect(
+      averageSessionAirtime(
+        [at("10:00", 3), at("11:00", 0), at("12:00", null), at("13:00", -2)],
+        oct28,
+      ),
+    ).toEqual({ sessions: 1, meanSeconds: 180 });
+  });
+
+  it("measures a Twitch tail of 2 min as 1 min", () => {
+    // Cut at 10 Nov 00:01: 4,321 - 2 min, then 00:02 -> 00:04.
+    const result = averageSessionAirtime(
+      [
+        {
+          ...span("2026-11-07T00:00:00Z", "2026-11-10T00:04:00Z"),
+          platform: "twitch",
+        },
+      ],
+      week,
+    );
+    expect(result).toEqual({ sessions: 2, meanSeconds: 2160 * 60 });
+  });
+});
+
+describe("sessionDurationMs", () => {
+  const begin = Date.parse("2026-11-10T00:02:00Z");
+  /** In minutes: a session `minutes` long, its stream ending `after` later. */
+  const measure = (
+    platform: string,
+    minutes: number,
+    opts: {
+      whole?: boolean;
+      airtimeMinutes?: number | null;
+      after?: number;
+    } = {},
+  ) => {
+    const end = begin + minutes * 60_000;
+    const ms = sessionDurationMs(
+      {
+        streamBeginsAt: new Date(begin),
+        streamEndsAt: new Date(end + (opts.after ?? 0) * 60_000),
+        platform,
+        airtimeMinutes: opts.airtimeMinutes ?? null,
+      },
+      [begin, end],
+      opts.whole ?? false,
+    );
+    return ms === null ? null : ms / 60_000;
+  };
+
+  it.each([
+    ["positive: the airtime", 50, 50],
+    ["absent: the elapsed time", null, 60],
+    ["zero: 0, not the elapsed time", 0, 0],
+    ["negative: no valid measurement", -5, null],
+  ])(
+    "measures a whole session by its airtime, %s",
+    (_case, airtime, expected) => {
+      expect(
+        measure("twitch", 60, { whole: true, airtimeMinutes: airtime }),
+      ).toBe(expected);
+    },
+  );
+
+  // Before the floor: 1 -> 1, 2 -> 2, 3 -> 1, 10 -> 8.
+  it.each([
+    [0.5, 0.5],
+    [1, 1],
+    [2, 1],
+    [3, 1],
+    [4, 2],
+    [10, 8],
+  ])(
+    "takes 2 min off a cut Twitch part of %s min, never below 1 min",
+    (minutes, expected) => {
+      expect(measure("twitch", minutes)).toBe(expected);
+    },
+  );
+
+  it("gives invalid intervals no positive time", () => {
+    expect(measure("twitch", 0)).toBe(0);
+    expect(measure("twitch", -5)).toBeNull();
+    expect(measure("kick", -5, { whole: true })).toBeNull();
+  });
+
+  it("leaves cut Kick and YouTube parts as they were", () => {
+    expect(measure("kick", 2)).toBe(2);
+    expect(measure("yt", 2)).toBe(2);
+    expect(measure("yt", 2, { after: 60 })).toBe(1);
+    expect(measure("yt", 1, { after: 60 })).toBe(1);
   });
 });
 

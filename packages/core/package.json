@@ -7,6 +7,7 @@
     "./tiers": "./src/tiers.ts",
     "./creator-aggregates": "./src/creator-aggregates.ts",
     "./rollups": "./src/rollups/index.ts",
+    "./session-replay-audit": "./src/rollups/session-replay-audit.ts",
     "./subscriber-sweep": "./src/subscriber-sweep.ts",
     "./clip-sync": "./src/clip-sync.ts"
   },

@@ -29,6 +29,10 @@ vi.mock("@/server/services/creator-streaming-stats", () => ({
 }));
 
 import { snapshotRouter } from "@/server/trpc/routers/snapshot";
+import {
+  averageSessionAirtime,
+  completeDayWindow,
+} from "@/server/services/streaming-stats";
 
 const HOUR_MS = 60 * 60 * 1000;
 const now = new Date();
@@ -273,4 +277,104 @@ describe("getRecentStreams and the creator's contact", () => {
       firstPage: { IRL: 1, Slots: 1 },
     });
   });
+});
+
+/** The durations in the list are the ones the average tile measures. */
+describe("getRecentStreams durations of cut streams", () => {
+  const fact = (
+    platform: string,
+    begin: string,
+    end: string,
+    airtimeMinutes: number,
+    averageViewers = 100,
+  ) => ({
+    ...stream("durations", 0, 1, "IRL", platform),
+    streamBeginsAt: new Date(begin),
+    streamEndsAt: new Date(end),
+    airtimeMinutes,
+    averageViewers,
+  });
+
+  async function listed(streamSessionFact: ReturnType<typeof fact>[]) {
+    const { client } = fakeDb({
+      ...ISHOWSPEED,
+      tableDay: freshTableDay(now),
+      streamSessionFact,
+    });
+    const caller = snapshotRouter.createCaller({
+      prisma: client,
+      session: null,
+      headers: new Headers(),
+      user: null,
+    } as unknown as Parameters<typeof snapshotRouter.createCaller>[0]);
+    const { sessions } = await caller.getRecentStreams({
+      creatorProfileId: MAIN_PROFILE,
+      pageSize: 50,
+    });
+    return sessions;
+  }
+
+  it("runs a YouTube channel's merged day from its earliest start to its latest measured end", async () => {
+    // Two 24/7 streams side by side. On 13 Nov one ends at 12:00 and the
+    // other is cut at midnight, which the sighting measures to 23:59.
+    const sessions = await listed([
+      fact("yt", "2026-11-08T00:00:00Z", "2026-11-13T12:00:00Z", 7920, 100),
+      fact("yt", "2026-11-08T06:00:00Z", "2026-11-14T06:00:00Z", 8640, 30),
+    ]);
+    expect(sessions.map((s) => [s.durationMinutes, s.avgViewers])).toEqual([
+      [3240, 30],
+      [4319, 130],
+      [4319, 130],
+      [4319, 130],
+      [4319, 130],
+    ]);
+  });
+
+  it.each([
+    ["twitch", [533, 3537]],
+    ["kick", [535, 3539]],
+  ])("measures the pieces of a cut %s stream", async (platform, minutes) => {
+    const sessions = await listed([
+      fact(platform, "2026-11-18T13:02:00Z", "2026-11-21T08:57:00Z", 4073),
+    ]);
+    expect(sessions.map((s) => s.durationMinutes)).toEqual(minutes);
+  });
+
+  it("shows a whole Twitch stream's feed airtime as it is", async () => {
+    // 719 min elapsed: the airtime is not elapsed - 2 min (717).
+    const sessions = await listed([
+      fact("twitch", "2026-11-08T10:38:00Z", "2026-11-08T22:37:00Z", 710),
+    ]);
+    expect(sessions.map((s) => s.durationMinutes)).toEqual([710]);
+  });
+
+  const month = completeDayWindow(30, new Date("2026-11-30T00:00:00Z"));
+  it.each([
+    // Whole, 719 min elapsed: the airtime, not elapsed - 2 min (717).
+    ["twitch", "2026-11-08T10:38:00Z", "2026-11-08T22:37:00Z", 700, [700], 700],
+    // Whole, explicit zero: 0, not the elapsed 60.
+    ["kick", "2026-11-08T10:00:00Z", "2026-11-08T11:00:00Z", 0, [0], 0],
+    // Whole, negative: not in the tile's mean, never shown negative.
+    ["yt", "2026-11-08T10:00:00Z", "2026-11-08T11:00:00Z", -5, [0], null],
+    // Cut at 10 Nov 00:01: 4,321 - 2 min, and a 2 min tail measured 1 min.
+    [
+      "twitch",
+      "2026-11-07T00:00:00Z",
+      "2026-11-10T00:04:00Z",
+      4323,
+      [1, 4319],
+      2160,
+    ],
+  ])(
+    "lists a %s stream %s - %s (airtime %s) as the tile measures it",
+    async (platform, begin, end, airtime, minutes, tileMinutes) => {
+      const stored = fact(platform, begin, end, airtime);
+      const sessions = await listed([stored]);
+      expect(sessions.map((s) => s.durationMinutes)).toEqual(minutes);
+      expect(averageSessionAirtime([stored], month)).toEqual({
+        sessions: minutes.length,
+        meanSeconds: tileMinutes === null ? null : tileMinutes * 60,
+      });
+    },
+  );
 });

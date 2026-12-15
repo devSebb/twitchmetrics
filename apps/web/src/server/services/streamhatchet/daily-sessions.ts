@@ -8,6 +8,8 @@ import {
 } from "@aws-sdk/client-s3";
 import { Prisma, prisma, type Platform } from "@twitchmetrics/database";
 import {
+  assertCompleteTwitchFile,
+  collectTwitchSessions,
   recomputeCreatorRollups as coreRecomputeCreatorRollups,
   recomputeRollups as coreRecomputeRollups,
   upsertStreamSessionFacts,
@@ -571,6 +573,13 @@ async function parseDailySessionCsv(input: {
     rowsAccepted++;
   }
 
+  // The file ended inside a quoted field: that last row is lost, which a
+  // Twitch file cannot afford (see assertCompleteTwitchFile).
+  if (pending && input.platform === "twitch") {
+    rowsScanned++;
+    rowsRejected++;
+  }
+
   return { rowsScanned, rowsAccepted, rowsRejected };
 }
 
@@ -606,7 +615,9 @@ export async function ingestStreamHatchetDailySessionObject(
   });
 
   // The S3 file was restated (new content) since we last imported it. Its rows
-  // must be replaced, not deduped against the stale ones.
+  // must be replaced, not deduped against the stale ones. Except on Twitch:
+  // SH has replaced full days with truncated files, so a restatement updates
+  // the sessions it has and never removes the others.
   const etagChanged =
     existingObject != null && existingObject.etag !== currentEtag;
 
@@ -675,16 +686,27 @@ export async function ingestStreamHatchetDailySessionObject(
   });
 
   try {
-    if (input.force || etagChanged) {
+    // Twitch is written once the whole file is read: a session can have
+    // several rows in it, and only then are they all known. Other platforms
+    // stream.
+    const twitchFile =
+      input.platform === "twitch" ? collectTwitchSessions() : null;
+
+    async function deletePreviousFacts() {
       await prisma.streamSessionFact.deleteMany({
         where: { sourceObjectId: sourceObject.id },
       });
+    }
+    if (!twitchFile && (input.force || etagChanged)) {
+      await deletePreviousFacts();
     }
 
     const object = await s3.send(
       new GetObjectCommand({
         Bucket: bucket,
         Key: key,
+        // Twitch: the object HEAD described, or the GET fails.
+        ...(twitchFile && head.ETag ? { IfMatch: head.ETag } : {}),
       }),
     );
 
@@ -699,13 +721,28 @@ export async function ingestStreamHatchetDailySessionObject(
     let updatedSessions = 0;
     let pendingSessions: StreamHatchetDailySession[] = [];
 
+    // Twitch: each account is looked up once per file, misses included. An
+    // account linked while the file is read would otherwise match only a
+    // session's later rows, and matchedOnly would drop the earlier ones.
+    const twitchOwners = new Map<string, string | null>();
+
     async function flushPendingSessions() {
       if (pendingSessions.length === 0) return;
       const batch = pendingSessions;
       pendingSessions = [];
 
-      const matches = await resolveBatchProfileMatches(input.platform, batch);
+      const matches = await resolveBatchProfileMatches(
+        input.platform,
+        batch.filter((session) => !twitchOwners.has(session.platformUserId)),
+      );
       for (const session of batch) {
+        if (twitchFile) {
+          const { platformUserId, rowHash } = session;
+          const owner =
+            twitchOwners.get(platformUserId) ?? matches.get(rowHash) ?? null;
+          twitchOwners.set(platformUserId, owner);
+          if (owner) matches.set(rowHash, owner);
+        }
         if (matches.has(session.rowHash)) matchedSessions++;
       }
 
@@ -718,18 +755,39 @@ export async function ingestStreamHatchetDailySessionObject(
             matches.get(session.rowHash) ?? null,
           ),
         );
+      if (twitchFile) {
+        for (const row of rows) twitchFile.add(row);
+        return;
+      }
+      await writeRows(rows);
+    }
+
+    async function writeRows(rows: Prisma.StreamSessionFactCreateManyInput[]) {
       if (rows.length === 0) return;
 
       // Upsert, not createMany: a stream still live at the export cut is
       // re-sighted in the next file with a slid window, and merges into the
       // row it already has (see upsertStreamSessionFacts).
-      const result = await upsertStreamSessionFacts(prisma, rows);
+      const result = await upsertStreamSessionFacts(prisma, rows, {
+        completeFile: twitchFile !== null,
+      });
       written += result.inserted;
       updatedSessions += result.updated;
     }
 
+    let bytesRead = 0;
+    async function* countBytes(body: Readable) {
+      for await (const part of body) {
+        bytesRead += (part as Buffer).length;
+        yield part;
+      }
+    }
+    const body = toNodeReadable(object.Body);
+
     const parseStats = await parseDailySessionCsv({
-      stream: toNodeReadable(object.Body),
+      stream: twitchFile
+        ? Readable.from(countBytes(body), { objectMode: false })
+        : body,
       platform: input.platform,
       partitionDate,
       onSession: async (session) => {
@@ -740,6 +798,25 @@ export async function ingestStreamHatchetDailySessionObject(
       },
     });
     await flushPendingSessions();
+
+    if (twitchFile) {
+      assertCompleteTwitchFile({
+        key,
+        sizes: [head.ContentLength, object.ContentLength],
+        etags: [head.ETag, object.ETag],
+        previousRows: existingObject?.rowCount,
+        bytesRead,
+        rowsScanned: parseStats.rowsScanned,
+        rowsRejected: parseStats.rowsRejected,
+      });
+      if (input.force) await deletePreviousFacts();
+      const sessions = twitchFile.sessions();
+      for (const rows of chunk(sessions, BATCH_SIZE)) {
+        await writeRows(rows);
+      }
+      // Rows that joined another row of their session.
+      updatedSessions += twitchFile.rowCount() - sessions.length;
+    }
 
     const rollups = input.skipRollups
       ? null

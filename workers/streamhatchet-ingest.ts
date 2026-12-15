@@ -25,6 +25,9 @@
  *                Refuses a file under 95 % of the rows last imported from it (a
  *                truncated re-export would replace full facts); --allow-smaller
  *                overrides when the smaller file is known to be right.
+ *                Twitch facts are only deleted once the new file is verified.
+ * --row-limit N  read only the first N rows. Dry run only for Twitch, where a file
+ *                is written whole or not at all (see assertCompleteTwitchFile).
  * --fill-missing re-parse an already-imported object WITHOUT deleting: only rows the
  *                unique key does not yet hold get inserted (createMany skipDuplicates),
  *                then that day's rollups are rebuilt. Used to backfill the yt rows the
@@ -45,6 +48,9 @@
 
 import { PrismaClient, Prisma, type Platform } from "@prisma/client";
 import {
+  REGENERATED_MIN_ROW_SHARE,
+  assertCompleteTwitchFile,
+  collectTwitchSessions,
   recomputeCreatorRollups as coreRecomputeCreatorRollups,
   recomputeRollups as coreRecomputeRollups,
   upsertStreamSessionFacts,
@@ -77,10 +83,9 @@ const DEFAULT_PROFILE = "streamhatchet-readonly";
 const SOURCE = "streamhatchet";
 const BATCH_SIZE = 1000;
 const DB_MAX_RETRIES = 5;
-// --refresh-regenerated: a re-export under this share of the rows we imported
-// is a truncation, not a correction. Weekday swing doesn't apply — same day.
-const REGENERATED_MIN_ROW_SHARE = 0.95;
-// ...and one has to bring this much more to be worth re-reading.
+// --refresh-regenerated: a re-export under REGENERATED_MIN_ROW_SHARE (core) of
+// the rows we imported is a truncation, not a correction. Weekday swing doesn't
+// apply — same day. One has to bring this much more to be worth re-reading.
 const REGENERATED_GAIN_ROW_SHARE = 1.01;
 
 function sleep(ms: number): Promise<void> {
@@ -176,6 +181,15 @@ function parseConfig(): ImportConfig {
 
   const rowLimitArg = argValue("--row-limit");
   const rowLimit = rowLimitArg ? Number.parseInt(rowLimitArg, 10) : undefined;
+
+  // A category row past the limit would be missing from its session.
+  if (
+    platformArg === "twitch" &&
+    args.includes("--write") &&
+    args.includes("--row-limit")
+  ) {
+    throw new Error("--row-limit cannot be combined with --write for twitch.");
+  }
 
   let dates: Date[];
   const singleDate = argValue("--date");
@@ -510,7 +524,9 @@ async function importOneDate(config: ImportConfig, date: Date) {
   }
 
   if (
-    (config.refreshRegenerated || config.force) &&
+    (config.refreshRegenerated ||
+      config.force ||
+      (config.write && config.platform === "twitch")) &&
     !config.allowSmaller &&
     existingObject?.rowCount != null &&
     s3RowCount != null &&
@@ -552,10 +568,13 @@ async function importOneDate(config: ImportConfig, date: Date) {
     return { scanned: 0, written: 0, skipped: 0, failed: 0, matched: 0 };
   }
 
-  const localPath = await downloadS3Object(config.bucket, key, {
-    profile: config.profile,
-    region: config.region,
-  });
+  const localPath = await downloadS3Object(
+    config.bucket,
+    key,
+    { profile: config.profile, region: config.region },
+    // Twitch: the object HEAD described, or the download fails.
+    config.platform === "twitch" ? (metadata.etag ?? undefined) : undefined,
+  );
 
   const matches = await loadExistingProfileMatches(config.platform);
   let matchedSessions = 0;
@@ -564,6 +583,11 @@ async function importOneDate(config: ImportConfig, date: Date) {
   // and not skipped either.
   let updatedSessions = 0;
   let pendingBatch: Prisma.StreamSessionFactCreateManyInput[] = [];
+  // Twitch is written once the whole file is read: a session can have several
+  // rows in it, and only then are they all known. Other platforms stream.
+  const twitchFile =
+    config.platform === "twitch" ? collectTwitchSessions() : null;
+  let bytesRead = 0;
 
   let sourceObjectId: string | null = null;
 
@@ -607,7 +631,9 @@ async function importOneDate(config: ImportConfig, date: Date) {
         platform: config.platform,
         partitionDate: date,
         status: "running",
-        rowCount: s3RowCount,
+        // Twitch keeps the last imported count until the file is verified: the
+        // --allow-smaller check compares with it.
+        ...(twitchFile ? {} : { rowCount: s3RowCount }),
         // Cleared until this attempt writes its last row.
         lastImportedAt: null,
         errorSummary: null,
@@ -627,7 +653,7 @@ async function importOneDate(config: ImportConfig, date: Date) {
         platform: config.platform,
         partitionDate: date,
         status: "running",
-        rowCount: s3RowCount,
+        rowCount: twitchFile ? null : s3RowCount,
         metadata: {
           s3RowCount,
           rowLimit: config.rowLimit ?? null,
@@ -639,13 +665,14 @@ async function importOneDate(config: ImportConfig, date: Date) {
   );
   sourceObjectId = sourceObject.id;
 
-  if (config.force) {
+  async function deletePreviousFacts() {
     await withRetry(() =>
       prisma.streamSessionFact.deleteMany({
         where: { sourceObjectId: sourceObject.id },
       }),
     );
   }
+  if (config.force && !twitchFile) await deletePreviousFacts();
 
   async function flushPendingBatch() {
     if (pendingBatch.length === 0) return;
@@ -653,7 +680,9 @@ async function importOneDate(config: ImportConfig, date: Date) {
     // re-sighted in the next file with a slid window, and merges into the row
     // it already has (see upsertStreamSessionFacts).
     const result = await withRetry(() =>
-      upsertStreamSessionFacts(prisma, pendingBatch),
+      upsertStreamSessionFacts(prisma, pendingBatch, {
+        completeFile: twitchFile !== null,
+      }),
     );
     written += result.inserted;
     updatedSessions += result.updated;
@@ -665,18 +694,52 @@ async function importOneDate(config: ImportConfig, date: Date) {
     platform: config.platform,
     partitionDate: date,
     rowLimit: config.rowLimit,
+    ...(twitchFile
+      ? {
+          onChunk: (chunk: Buffer) => {
+            bytesRead += chunk.length;
+          },
+        }
+      : {}),
     onSession: async (session) => {
       const creatorProfileId = resolveCreatorProfileId(session, matches);
       if (creatorProfileId) matchedSessions++;
       if (config.matchedOnly && !creatorProfileId) return;
-      pendingBatch.push(
-        sessionCreateInput(session, sourceObject.id, creatorProfileId),
+      const row = sessionCreateInput(
+        session,
+        sourceObject.id,
+        creatorProfileId,
       );
+      if (twitchFile) {
+        twitchFile.add(row);
+        return;
+      }
+      pendingBatch.push(row);
       if (pendingBatch.length >= BATCH_SIZE) {
         await flushPendingBatch();
       }
     },
   });
+  if (twitchFile) {
+    assertCompleteTwitchFile({
+      key,
+      sizes: [metadata.size],
+      expectedRows: s3RowCount,
+      // --allow-smaller: the file is known to be right at its size.
+      previousRows: config.allowSmaller ? null : existingObject?.rowCount,
+      bytesRead,
+      rowsScanned: parseStats.rowsScanned,
+      rowsRejected: parseStats.rowsRejected,
+    });
+    if (config.force) await deletePreviousFacts();
+    const sessions = twitchFile.sessions();
+    for (let i = 0; i < sessions.length; i += BATCH_SIZE) {
+      pendingBatch = sessions.slice(i, i + BATCH_SIZE);
+      await flushPendingBatch();
+    }
+    // Rows that joined another row of their session.
+    updatedSessions += twitchFile.rowCount() - sessions.length;
+  }
   await flushPendingBatch();
 
   const rollups = await recomputeRollups({

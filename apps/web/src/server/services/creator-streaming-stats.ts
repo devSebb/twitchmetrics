@@ -108,9 +108,9 @@ const SESSION_LOOKBACK_DAYS = 60;
  * Every Stream Hatchet session that overlaps the window, per creator, for
  * Avg Airtime (averageSessionAirtime): BI averages whole streams, so a
  * stream that began before the window or crosses midnight is one session.
- * The channel and video id are there because BI counts and averages per
- * channel and counts a YouTube stream once; the feed's airtime because
- * Twitch's runs 2 min under end - start.
+ * The channel is there because BI counts and averages sessions per
+ * channel, the video id to identify the stored stream; the feed's airtime
+ * is the duration of a stream that is one session.
  */
 export async function loadSessionSpans(
   db: PrismaClient,
@@ -128,7 +128,7 @@ export async function loadSessionSpans(
         gte: new Date(window.start.getTime() - SESSION_LOOKBACK_DAYS * DAY_MS),
         lt: window.end,
       },
-      streamEndsAt: { gt: window.start },
+      streamEndsAt: { gte: window.start },
       streamBeginsAt: { lt: window.end },
       ...(shPlatforms ? { platform: { in: shPlatforms } } : {}),
     },

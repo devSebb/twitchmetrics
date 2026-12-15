@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { execFile } from "node:child_process";
 import readline from "node:readline";
+import { PassThrough } from "node:stream";
 import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
@@ -160,6 +161,7 @@ export async function downloadS3Object(
   bucket: string,
   key: string,
   options: AwsOptions,
+  expectedEtag?: string,
 ): Promise<string> {
   const dir = await mkdtemp(path.join(tmpdir(), "streamhatchet-object-"));
   const outputPath = path.join(dir, path.basename(key));
@@ -171,6 +173,7 @@ export async function downloadS3Object(
     bucket,
     "--key",
     key,
+    ...(expectedEtag ? ["--if-match", `"${expectedEtag}"`] : []),
     ...awsBaseArgs(options),
     outputPath,
   ]);
@@ -378,13 +381,24 @@ export async function parseDailySessionCsv(input: {
   partitionDate: Date;
   rowLimit?: number;
   onSession: (session: StreamHatchetDailySession) => Promise<void> | void;
+  /** Receives every raw chunk the parser reads, in order. */
+  onChunk?: (chunk: Buffer) => void;
 }): Promise<{
   rowsScanned: number;
   rowsAccepted: number;
   rowsRejected: number;
 }> {
-  const stream = createReadStream(input.filePath, { encoding: "utf8" });
-  const rl = readline.createInterface({ input: stream, crlfDelay: Infinity });
+  const stream = createReadStream(input.filePath);
+  const { onChunk } = input;
+  if (onChunk) stream.on("data", (chunk) => onChunk(chunk as Buffer));
+  // Decoded as the old `encoding: "utf8"` read stream did, across chunk
+  // boundaries and with its flush of a cut-off character at the end of the file.
+  const text = new PassThrough({ encoding: "utf8" });
+  stream.on("error", (err) => text.destroy(err));
+  const rl = readline.createInterface({
+    input: stream.pipe(text),
+    crlfDelay: Infinity,
+  });
 
   let header: string[] | null = null;
   let pending = "";
@@ -392,33 +406,50 @@ export async function parseDailySessionCsv(input: {
   let rowsAccepted = 0;
   let rowsRejected = 0;
 
-  for await (const line of rl) {
-    pending = pending ? `${pending}\n${line}` : line;
-    if (!isCsvRecordComplete(pending)) continue;
+  try {
+    for await (const line of rl) {
+      pending = pending ? `${pending}\n${line}` : line;
+      if (!isCsvRecordComplete(pending)) continue;
 
-    const cells = parseCsvRecord(pending);
-    pending = "";
+      const cells = parseCsvRecord(pending);
+      pending = "";
 
-    if (!header) {
-      header = cells;
-      continue;
+      if (!header) {
+        header = cells;
+        continue;
+      }
+
+      if (input.rowLimit && rowsScanned >= input.rowLimit) break;
+      rowsScanned++;
+
+      const row = Object.fromEntries(
+        header.map((column, index) => [column, cells[index] ?? ""]),
+      );
+      const session = normalizeRow(row, input.platform, input.partitionDate);
+
+      if (!session) {
+        rowsRejected++;
+        continue;
+      }
+
+      await input.onSession(session);
+      rowsAccepted++;
     }
+  } finally {
+    rl.close();
+    stream.destroy();
+    text.destroy();
+  }
 
-    if (input.rowLimit && rowsScanned >= input.rowLimit) break;
+  // A Twitch file that ends inside a quoted record is truncated: count that
+  // record as scanned and rejected so the row-count checks fail closed.
+  if (
+    pending &&
+    input.platform === "twitch" &&
+    !(input.rowLimit && rowsScanned >= input.rowLimit)
+  ) {
     rowsScanned++;
-
-    const row = Object.fromEntries(
-      header.map((column, index) => [column, cells[index] ?? ""]),
-    );
-    const session = normalizeRow(row, input.platform, input.partitionDate);
-
-    if (!session) {
-      rowsRejected++;
-      continue;
-    }
-
-    await input.onSession(session);
-    rowsAccepted++;
+    rowsRejected++;
   }
 
   return { rowsScanned, rowsAccepted, rowsRejected };
