@@ -6,6 +6,9 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
 jobs:
   ci:
     runs-on: ubuntu-latest
@@ -30,6 +33,24 @@ jobs:
 
       - name: Lint
         run: pnpm -r lint
+
+      # The Stream Hatchet importer's SQL tests run it through the DuckDB CLI
+      # (profile-game-channels.test.ts; skipped without it). Same pinned
+      # version as the daily job (sh-daily-sessions.yml).
+      - name: Install DuckDB CLI
+        env:
+          # sha256 of v1.5.6 duckdb_cli-linux-amd64.zip (GitHub release digest,
+          # same as install.duckdb.org/v1.5.6, checked 2026-12-19).
+          DUCKDB_ZIP_SHA256: 6e89deac1ebbc36eed0291caf8b567b030c7b86ac35998f71854e22b3c5d5e2f
+        run: |
+          curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors \
+            https://github.com/duckdb/duckdb/releases/download/v1.5.6/duckdb_cli-linux-amd64.zip -o "$RUNNER_TEMP/duckdb.zip"
+          echo "$DUCKDB_ZIP_SHA256  $RUNNER_TEMP/duckdb.zip" | sha256sum -c -
+          mkdir -p "$HOME/.local/bin"
+          unzip -o "$RUNNER_TEMP/duckdb.zip" duckdb -d "$HOME/.local/bin"
+          chmod +x "$HOME/.local/bin/duckdb"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          "$HOME/.local/bin/duckdb" --version
 
       # After Prisma generate: some tests import the generated client.
       - name: Test
