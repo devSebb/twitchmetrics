@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { PrismaClient } from "@twitchmetrics/database";
+import { describeError } from "./db-retry";
 
 /**
  * One writing run of a worker at a time, wherever it was started (the
@@ -222,7 +223,7 @@ export async function acquireLease(
     if (fenced > 0) return;
     renew().catch((err: unknown) =>
       log("Run lease renewal failed", {
-        error: err instanceof Error ? err.message : String(err),
+        error: describeError(err).message,
       }),
     );
   }, LEASE_RENEW_EVERY_MS);

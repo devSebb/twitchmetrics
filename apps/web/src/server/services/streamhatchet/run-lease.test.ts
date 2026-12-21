@@ -232,6 +232,35 @@ describe("run lease", () => {
       start + minutes(5) + LEASE_TTL_MS,
     );
   });
+
+  it("logs a failed renewal without the credentials in the error", async () => {
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    const { db } = fakeDb();
+    const logs: { message: string; data?: unknown }[] = [];
+    const run = asLease(
+      await acquireLease(db, RUN, (message, data) => {
+        logs.push({ message, data });
+      }),
+    );
+    leases.push(run);
+    const transaction = db.$transaction;
+    db.$transaction = (() =>
+      Promise.reject(
+        new Error(
+          "Can't reach database server at postgresql://app:p@ss/w0rd@ep-x.neon.tech/neondb",
+        ),
+      )) as unknown as typeof db.$transaction;
+    await vi.advanceTimersByTimeAsync(LEASE_RENEW_EVERY_MS);
+    db.$transaction = transaction;
+    expect(logs.at(-1)).toEqual({
+      message: "Run lease renewal failed",
+      data: {
+        error:
+          "Can't reach database server at postgresql://***@ep-x.neon.tech/neondb",
+      },
+    });
+    expect(JSON.stringify(logs)).not.toMatch(/p@ss|w0rd/);
+  });
 });
 
 describe("fencing", () => {
