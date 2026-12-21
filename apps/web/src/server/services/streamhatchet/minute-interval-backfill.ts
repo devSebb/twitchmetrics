@@ -56,6 +56,14 @@ export type FileRow = {
 /** A stored row's key: platformUserId, gameName. */
 export type StoredKey = { u: string; g: string };
 
+/** The key the importer stores a file row under (gameName via storedText). */
+export function storedKey(userId: string, game: string | null): StoredKey {
+  return { u: userId, g: storedText(game, 300) ?? "" };
+}
+
+/** A key as one string, for sets and maps. */
+export const storedKeyId = (key: StoredKey) => `${key.u}\u0000${key.g}`;
+
 /**
  * One row to fill: its key as the importer stored it (platformUserId,
  * gameName), the file's airtime and the row's exact minute ranges. Short
@@ -83,8 +91,8 @@ export function planIntervalRows(fileRows: FileRow[]): {
 } {
   const byKey = new Map<string, { key: StoredKey; rows: FileRow[] }>();
   for (const row of fileRows) {
-    const key = { u: row.userId, g: storedText(row.game, 300) ?? "" };
-    const id = `${key.u}\u0000${key.g}`;
+    const key = storedKey(row.userId, row.game);
+    const id = storedKeyId(key);
     const same = byKey.get(id);
     if (same) same.rows.push(row);
     else byKey.set(id, { key, rows: [row] });

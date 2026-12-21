@@ -52,6 +52,17 @@
  * unchanged, skipped (airtime differs), invalid, and the file's rows with no
  * stored row (channels linked after the import).
  *
+ * --missing-rows-only adds, to days already imported, the ShChannelGameDaily
+ * and ShChannelDaily rows they lack: channels linked to a profile after the
+ * day was imported (the import keeps only channels we hold then). Same day
+ * rules as --intervals-only; the rows are built by the full import's own
+ * code, in one transaction per day, and only keys with no stored row are
+ * inserted. Nothing is updated or deleted; ShGameDaily (built from the game
+ * file, so already counting every channel), the series and the source
+ * marker are left alone. A key two file rows share is skipped. Dry run
+ * unless --write; not with --force or --intervals-only. Per day it logs the
+ * keys missing, rows inserted, duplicates, conflicts, attempts and timings.
+ *
  * Usage:
  *   npx tsx --env-file=apps/web/.env.local workers/streamhatchet-profile-game.ts --date 2026-11-24
  *   npx tsx --env-file=apps/web/.env.local workers/streamhatchet-profile-game.ts --days 3 --write
@@ -59,6 +70,8 @@
  *     --platform twitch --start-date 2026-08-28 --end-date 2026-11-25 --write
  *   npx tsx --env-file=apps/web/.env.local workers/streamhatchet-profile-game.ts \
  *     --days 30 --intervals-only --write
+ *   npx tsx --env-file=apps/web/.env.local workers/streamhatchet-profile-game.ts \
+ *     --days 30 --missing-rows-only --write
  *
  * Flags:
  *   --platform twitch|kick|yt|all   default all
@@ -66,6 +79,7 @@
  *   --write              store the day (otherwise dry run)
  *   --force              import again although the files have not changed
  *   --intervals-only     only fill minuteIntervals on imported days (see above)
+ *   --missing-rows-only  only add the channel rows imported days lack (see above)
  *   --series-days N      keep the per-minute game series only for days within
  *                        N days of today (default 30)
  *   --profile P          AWS CLI profile (default streamhatchet-readonly;
@@ -81,10 +95,15 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { canonicalProfileId } from "../apps/web/src/server/services/identity/canonical-profile";
 import {
-  exactMinuteIntervals,
-  type MinuteIntervals,
-  type MinuteProblem,
-} from "../apps/web/src/server/services/streamhatchet/minute-intervals";
+  channelDayRow,
+  channelGameMinuteIntervals,
+  channelGameRow,
+  epoch,
+  newMinuteIntervalCounts,
+  type ChannelDayLine,
+  type ChannelGameLine,
+  type MinuteIntervalCounts,
+} from "../apps/web/src/server/services/streamhatchet/profile-game-rows";
 import {
   channelDaySql,
   channelSource,
@@ -116,6 +135,12 @@ import {
   type FileRow,
   type IntervalCounts,
 } from "../apps/web/src/server/services/streamhatchet/minute-interval-backfill";
+import {
+  applyMissingRows,
+  conflictingModes,
+  findAbsentKeys,
+  planMissingRows,
+} from "../apps/web/src/server/services/streamhatchet/missing-rows-backfill";
 
 const prisma = new PrismaClient();
 const args = process.argv.slice(2);
@@ -155,6 +180,7 @@ function log(message: string, data?: Record<string, unknown>) {
 const write = args.includes("--write");
 const force = args.includes("--force");
 const intervalsOnly = args.includes("--intervals-only");
+const missingRowsOnly = args.includes("--missing-rows-only");
 const awsProfile = argValue("--profile") ?? "streamhatchet-readonly";
 const workDirArg = argValue("--work-dir");
 /** Scratch root: --work-dir, else a new private directory for this run. */
@@ -423,48 +449,6 @@ function insertFile<Row, Data>(
 
 // Shared with --intervals-only, which matches rows by the stored game name.
 const text = storedText;
-const epoch = (seconds: number | null): Date | null =>
-  seconds == null ? null : new Date(Number(seconds) * 1000);
-
-/** A line of cg.json: one channel's game on the day (channelDaySql). */
-type ChannelGameLine = {
-  user_id: string;
-  creator_profile_id: string;
-  display_name: string | null;
-  game: string;
-  game_id: string | null;
-  airtime: number;
-  mw: number;
-  peak: number | null;
-  minute_state: string;
-  minute_intervals: unknown;
-};
-
-/** The day's channel-game rows by how their minute ranges came out. */
-type MinuteIntervalCounts = Record<"stored" | MinuteProblem, number>;
-
-function newMinuteIntervalCounts(): MinuteIntervalCounts {
-  return { stored: 0, empty: 0, malformed: 0, "airtime-mismatch": 0 };
-}
-
-/** The row's minute ranges, or null (counted by reason) when not exact. */
-function channelGameMinuteIntervals(
-  r: ChannelGameLine,
-  counts: MinuteIntervalCounts,
-): MinuteIntervals | null {
-  if (r.minute_state !== "ok") {
-    counts[
-      r.minute_state === "empty" || r.minute_state === "airtime-mismatch"
-        ? r.minute_state
-        : "malformed"
-    ]++;
-    return null;
-  }
-  // Checked again as the site reads them.
-  const result = exactMinuteIntervals(r.minute_intervals, Number(r.airtime));
-  counts[result.problem ?? "stored"]++;
-  return result.intervals;
-}
 
 /** Dry run: how the day's rows would get their minute ranges. */
 async function countMinuteIntervals(
@@ -536,68 +520,14 @@ async function writeDayIn(
   const minuteIntervals = newMinuteIntervalCounts();
   const channelGames = await insertFile(
     `${dir}/cg.json`,
-    (r: ChannelGameLine): Prisma.ShChannelGameDailyCreateManyInput => ({
-      platform,
-      date: day,
-      creatorProfileId: r.creator_profile_id,
-      platformUserId: r.user_id,
-      displayName: text(r.display_name, 200),
-      gameName: text(r.game, 300) ?? "",
-      shGameId: r.game_id,
-      airtimeMinutes: Number(r.airtime),
-      minutesWatched: BigInt(r.mw),
-      averageViewers: r.airtime > 0 ? Number(r.mw) / Number(r.airtime) : null,
-      peakViewers: r.peak == null ? null : Number(r.peak),
-      // Left null (not written) when the samples are not exact.
-      minuteIntervals:
-        channelGameMinuteIntervals(r, minuteIntervals) ?? undefined,
-    }),
+    (r: ChannelGameLine) => channelGameRow(platform, day, r, minuteIntervals),
     (data) => tx.shChannelGameDaily.createMany({ data, skipDuplicates: true }),
   );
   const cgMs = lap();
 
   const channels = await insertFile(
     `${dir}/cd.json`,
-    (r: {
-      user_id: string;
-      creator_profile_id: string;
-      display_name: string | null;
-      username: string | null;
-      logo: string | null;
-      followers: number | null;
-      start_followers: number | null;
-      primary_game: string | null;
-      games: string[] | null;
-      languages: string[] | null;
-      airtime: number;
-      mw: number;
-      peak: number | null;
-      peak_ts: number | null;
-      intervals: number[][];
-    }): Prisma.ShChannelDailyCreateManyInput => ({
-      platform,
-      date: day,
-      creatorProfileId: r.creator_profile_id,
-      platformUserId: r.user_id,
-      username: text(r.username, 200),
-      displayName: text(r.display_name, 200),
-      logoUrl: text(r.logo, 1000),
-      airtimeMinutes: Number(r.airtime),
-      minutesWatched: BigInt(r.mw),
-      averageViewers: r.airtime > 0 ? Number(r.mw) / Number(r.airtime) : null,
-      peakViewers: r.peak == null ? null : Number(r.peak),
-      peakViewersAt: epoch(r.peak_ts),
-      followers: r.followers == null ? null : BigInt(r.followers),
-      // BI's New Followers for the day is followers - startFollowers (Twitch).
-      startFollowers:
-        r.start_followers == null ? null : BigInt(r.start_followers),
-      primaryGameName: text(r.primary_game, 300),
-      gameNames: (r.games ?? [])
-        .map((g) => text(g, 300))
-        .filter((g): g is string => g !== null),
-      languages: (r.languages ?? []).filter(Boolean),
-      intervals: r.intervals,
-    }),
+    (r: ChannelDayLine) => channelDayRow(platform, day, r),
     (data) => tx.shChannelDaily.createMany({ data, skipDuplicates: true }),
   );
   const cdMs = lap();
@@ -837,19 +767,14 @@ async function importDay(
 }
 
 /**
- * --intervals-only: fills ShChannelGameDaily.minuteIntervals on a day
- * already imported from the files there now, without replacing the day
- * (minute-interval-backfill.ts). Sets that column only, on stored rows whose
- * airtime is the file's; a day whose files changed, or that is not
- * completed, needs a full --force re-import and is left alone.
+ * For --intervals-only and --missing-rows-only: the day's files, when its
+ * import completed from these very files (same fingerprint); otherwise why
+ * not, logged: "missing" (files not there) or "needs-full-import".
  */
-async function fillMinuteIntervals(
+async function importedUnchangedDay(
   platform: ShPlatform,
   date: string,
-  accountsPath: string,
-): Promise<
-  "intervals-written" | "intervals-dry-run" | "needs-full-import" | "missing"
-> {
+): Promise<DayFiles | "missing" | "needs-full-import"> {
   const files = listDayFiles(platform, date);
   if (!files) return "missing";
   const existing = await prisma.streamHatchetSourceObject.findUnique({
@@ -866,6 +791,39 @@ async function fillMinuteIntervals(
     );
     return "needs-full-import";
   }
+  return files;
+}
+
+/** After the read: whether it read the files the import used (logged if not). */
+function filesUnchanged(
+  platform: ShPlatform,
+  date: string,
+  files: DayFiles,
+): boolean {
+  if (listDayFiles(platform, date)?.etag === files.etag) return true;
+  log("Files changed while reading; needs a full --force re-import, skipping", {
+    platform,
+    date,
+  });
+  return false;
+}
+
+/**
+ * --intervals-only: fills ShChannelGameDaily.minuteIntervals on a day
+ * already imported from the files there now, without replacing the day
+ * (minute-interval-backfill.ts). Sets that column only, on stored rows whose
+ * airtime is the file's; a day whose files changed, or that is not
+ * completed, needs a full --force re-import and is left alone.
+ */
+async function fillMinuteIntervals(
+  platform: ShPlatform,
+  date: string,
+  accountsPath: string,
+): Promise<
+  "intervals-written" | "intervals-dry-run" | "needs-full-import" | "missing"
+> {
+  const files = await importedUnchangedDay(platform, date);
+  if (typeof files === "string") return files;
 
   const dir = mkdtempSync(`${workDir}/${platform}-${date}-`);
   try {
@@ -887,14 +845,7 @@ async function fillMinuteIntervals(
         intervals: channelGameMinuteIntervals(r, checks),
       });
     }
-    // Read from the files the import used: none replaced meanwhile.
-    if (listDayFiles(platform, date)?.etag !== files.etag) {
-      log(
-        "Files changed while reading; needs a full --force re-import, skipping",
-        { platform, date },
-      );
-      return "needs-full-import";
-    }
+    if (!filesUnchanged(platform, date, files)) return "needs-full-import";
     const { rows, keys, duplicateKeys } = planIntervalRows(fileRows);
     // Read only, before any write: the file's keys with no stored row.
     const keysWithoutRow = await countKeysWithoutRow(
@@ -960,6 +911,85 @@ async function fillMinuteIntervals(
   }
 }
 
+/**
+ * --missing-rows-only: adds the ShChannelGameDaily and ShChannelDaily rows a
+ * day already imported lacks (channels linked after the import), built as
+ * the full import builds them (missing-rows-backfill.ts). Inserts only;
+ * the day's other rows, ShGameDaily, the series and the source marker stay
+ * as they are. A day whose files changed, or that is not completed, needs a
+ * full --force re-import and is left alone.
+ */
+async function addMissingRows(
+  platform: ShPlatform,
+  date: string,
+  accountsPath: string,
+): Promise<
+  | "missing-rows-written"
+  | "missing-rows-dry-run"
+  | "needs-full-import"
+  | "missing"
+> {
+  const files = await importedUnchangedDay(platform, date);
+  if (typeof files === "string") return files;
+
+  const dir = mkdtempSync(`${workDir}/${platform}-${date}-`);
+  try {
+    const started = Date.now();
+    // The import's own read: same validation, same accounts join.
+    const totals = buildDay(platform, date, accountsPath, dir, false);
+    const plan = await planMissingRows(dir);
+    if (!filesUnchanged(platform, date, files)) return "needs-full-import";
+    const readMs = Date.now() - started;
+    const about = {
+      platform,
+      date,
+      heldRows: totals.heldRows,
+      heldChannels: totals.heldChannels,
+      channelGames: plan.channelGames,
+      channelDays: plan.channelDays,
+      duplicateKeys: plan.duplicateKeys,
+      duplicateChannels: plan.duplicateChannels,
+    };
+
+    if (!write) {
+      const absent = await findAbsentKeys(prisma, platform, date, plan);
+      log("Missing rows (dry run, nothing written)", {
+        ...about,
+        missingChannelGames: absent.channelGames.size,
+        missingChannels: absent.channels.size,
+        ms: { read: readMs, total: Date.now() - started },
+      });
+      return "missing-rows-dry-run";
+    }
+
+    // Behind the run lease, like any write (see main).
+    const held = lease;
+    if (!held) throw new Error("Writing without the run lease");
+    await held.renew();
+    const outcome = await runDayTransaction(
+      held,
+      "Missing rows write",
+      (tx) => applyMissingRows(tx, platform, date, dir, plan),
+      { log },
+    );
+    const { ms, ...result } = outcome.result;
+    log("Missing rows written", {
+      ...about,
+      ...result,
+      attempts: outcome.attempts,
+      ms: {
+        read: readMs,
+        ...ms,
+        commit: outcome.commitMs,
+        total: Date.now() - started,
+      },
+    });
+    return "missing-rows-written";
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 /** One writing run at a time, wherever it was started (run-lease.ts). */
 let lease: Lease | null = null;
 
@@ -969,6 +999,8 @@ async function main() {
       "--intervals-only and --force go apart: --intervals-only fills days already imported from unchanged files; a changed day needs a full --force re-import",
     );
   }
+  const modes = conflictingModes({ force, intervalsOnly, missingRowsOnly });
+  if (modes) throw new Error(modes);
   const dates = resolveDates();
   const platforms = resolvePlatforms();
   if (write) {
@@ -998,6 +1030,7 @@ async function main() {
     write,
     force,
     intervalsOnly,
+    missingRowsOnly,
     platforms,
     from: dates[0],
     to: dates[dates.length - 1],
@@ -1015,7 +1048,9 @@ async function main() {
         try {
           const result = intervalsOnly
             ? await fillMinuteIntervals(platform, date, accountsPath)
-            : await importDay(platform, date, accountsPath);
+            : missingRowsOnly
+              ? await addMissingRows(platform, date, accountsPath)
+              : await importDay(platform, date, accountsPath);
           counts[result] = (counts[result] ?? 0) + 1;
         } catch (err) {
           if (err instanceof LeaseLost) throw err;
