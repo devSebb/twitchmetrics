@@ -86,6 +86,30 @@
  * same count is a mismatch. A creator with a gap is incomplete: not scored,
  * listed.
  *
+ * SLOW LINKS. Each DuckDB request may take 600 s (DuckDB's default of 30 s
+ * limits the whole request, not only a stall) and is retried by DuckDB; a
+ * platform-day whose read still fails on a network/IO error (or runs past
+ * --file-timeout-min) is read again, 3 attempts in all, each logged. Query,
+ * data, credential and missing-object errors are not retried. Listings are
+ * retried the same way; a day that cannot be listed is not downloaded. Only a
+ * complete attempt's rows are used.
+ *
+ * ORACLE CACHE (--oracle-cache DIR). A platform-day is saved (one file, mode
+ * 0600, an exclusively created random temp file + rename) only if it passes
+ * the platform-day checks above (read complete and listing unchanged; import
+ * record present and `completed`, its file count and fingerprint equal to
+ * S3's) and every row is sound (asked-for id, one row per channel and game,
+ * usable samples; also checked on load). The per-channel comparison with our
+ * database does NOT block saving: it runs on cached rows every time. An entry
+ * holds the cohort rows as DuckDB returned them, no credential and no URL. A later
+ * run reuses it only if platform, day, the channel ids asked for, the query
+ * text and the live listing (name, size, ETag of every object, taken in that
+ * run) are all the same and the entry is intact; otherwise the day is read
+ * again and the entry replaced. The listing and all database checks run every
+ * time. With --cohort-in the ids asked for are the cohort file's, so old-code
+ * and new-code runs share entries. Failed days are never cached, and an
+ * interrupted run resumes from what was saved.
+ *
  * SCORE per creator x game row, difference = ours - oracle, minutes as served:
  *  Exact    equal. (Strict is the same test: durations have no display slack.)
  *  Material 0 < |difference| <= 1 % of the oracle.
@@ -114,7 +138,9 @@
  *  - S3 listing for the fingerprint: ListObjectsV2 only (no object is read),
  *    the same profile, through the S3 SDK of apps/web (resolved as in
  *    alphakep-popular-games.ts).
- *  - Files written: only the --cohort-out file you name (never overwritten).
+ *  - Files written: only the --cohort-out file you name (never overwritten)
+ *    and, with --oracle-cache, the cache entries in that directory (replaced
+ *    when stale).
  *    Output goes to stdout, progress to stderr.
  *
  * One-time setup if the extensions are not installed (the script stops and says so):
@@ -127,7 +153,7 @@
  *     [--now 2026-12-19T12:00:00Z] [--cohort-out cohort.json | --cohort-in cohort.json] \
  *     [--multi 150] [--controls 50] [--seed t5] [--min-control-airtime 600] \
  *     [--multi-budget 2000] [--control-budget 600] [--concurrency 3] \
- *     [--file-timeout-min 20] [--duckdb duckdb] [--json]
+ *     [--file-timeout-min 60] [--oracle-cache DIR] [--duckdb duckdb] [--json]
  *
  *   --now                  the request time; the window is the 30 complete
  *                          UTC days before its day (as the service). With
@@ -144,16 +170,21 @@
  *   --multi-budget         most multi candidates examined (default 2000).
  *   --control-budget       most control candidates examined (default 600).
  *   --concurrency          platform-days read at once (default 3).
- *   --file-timeout-min     per platform-day, then it counts as failed (20).
+ *   --file-timeout-min     per read attempt of a platform-day (default 60).
+ *   --oracle-cache DIR     save and reuse platform-days read from S3 (above).
  *   --duckdb               the CLI to run (default duckdb).
  *   --json                 also print the full result as JSON.
  */
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import {
+  closeSync,
   existsSync,
+  mkdirSync,
   mkdtempSync,
+  openSync,
   readFileSync,
+  renameSync,
   rmSync,
   statSync,
   writeFileSync,
@@ -234,13 +265,14 @@ type Args = {
   duckdb: string;
   cohortOut: string | null;
   cohortIn: string | null;
+  oracleCache: string | null;
   json: boolean;
 };
 
 const USAGE =
   "usage: popular-games-sweep.ts [--now ISO] [--cohort-out PATH | --cohort-in PATH] [--multi N] [--controls N] " +
   "[--seed TEXT] [--min-control-airtime MIN] [--multi-budget N] [--control-budget N] [--concurrency N] " +
-  "[--file-timeout-min N] [--duckdb PATH] [--json]";
+  "[--file-timeout-min N] [--oracle-cache DIR] [--duckdb PATH] [--json]";
 
 function intArg(
   value: string | undefined,
@@ -274,6 +306,7 @@ function parseArgs(argv: string[]): Args {
         duckdb: { type: "string" },
         "cohort-out": { type: "string" },
         "cohort-in": { type: "string" },
+        "oracle-cache": { type: "string" },
         json: { type: "boolean" },
       },
       strict: true,
@@ -321,11 +354,12 @@ function parseArgs(argv: string[]): Args {
     ),
     concurrency: intArg(str("concurrency"), "--concurrency", 3, 1, 8),
     fileTimeoutMs:
-      intArg(str("file-timeout-min"), "--file-timeout-min", 20, 1, 240) *
+      intArg(str("file-timeout-min"), "--file-timeout-min", 60, 1, 240) *
       60_000,
     duckdb,
     cohortOut,
     cohortIn,
+    oracleCache: str("oracle-cache") ? resolvePath(str("oracle-cache")!) : null,
     json: values.json === true,
   };
 }
@@ -500,6 +534,8 @@ type Plan = {
   resolveGame: ResolveGame;
   /** Hash of the catalog games and aliases the resolver was built from (at sweep start). */
   nameFingerprint: string;
+  /** --cohort-out was written in this run. */
+  cohortWritten: boolean;
   /** Set at the end of the sweep when the catalog is no longer what it was (fatal). */
   nameCatalogProblem: string | null;
 };
@@ -799,6 +835,7 @@ async function buildCohort(
     resolveGame,
     nameFingerprint: nameFingerprint(setup.sources),
     nameCatalogProblem: null,
+    cohortWritten: false,
   };
   const evaluate = (cand: PoolRow, cls: Cls, rank: number) =>
     readOnly(s, prisma, 180, (tx) =>
@@ -1231,6 +1268,10 @@ type FileRun = {
   /** The importer's source fingerprint of the prefixes as listed now (null: see fingerprintWhy). */
   fingerprint: string | null;
   fingerprintWhy: string | null;
+  /** Rows from --oracle-cache, or read from S3 in this run. */
+  source: "cache" | "read";
+  /** DuckDB read attempts in this run (0: cache hit, or the listing failed). */
+  attempts: number;
   seconds: number;
 };
 type IncompleteRow = {
@@ -1321,23 +1362,32 @@ const LOAD_EXTENSIONS = `
     LOAD httpfs;
     LOAD aws;`;
 const CREATE_SECRET = `CREATE SECRET (TYPE s3, PROVIDER credential_chain, PROFILE '${AWS_PROFILE}');`;
+/**
+ * DuckDB 1.5.4 httpfs: http_timeout is in SECONDS and limits a whole request,
+ * not only a stall (default 30), so a large range of a CSV that is still
+ * arriving on a slow link is cut off. A dead connection is bounded by the
+ * retries and, above them, by --file-timeout-min.
+ */
+const HTTP_SETTINGS = `
+    SET http_timeout=600;
+    SET http_retries=5;
+    SET http_retry_wait_ms=1000;
+    SET http_retry_backoff=2;`;
 function preamble(scratch: string): string {
   if (scratch.includes("'"))
     throw new Error("temp directory path contains a quote");
   return `${LOAD_EXTENSIONS}
-    SET s3_region='${AWS_REGION}';
+    SET s3_region='${AWS_REGION}';${HTTP_SETTINGS}
     ${CREATE_SECRET}
     SET temp_directory='${scratch}';
     SET enable_progress_bar=false;`;
 }
 
-/** The query for one platform-day: file count, then the cohort's rows only. */
-function dayQuery(
-  shPlatform: ShPlatform,
-  day: string,
-  ids: string[],
-  scratch: string,
-): string {
+/**
+ * The statements of one platform-day: file count, then the cohort's rows only.
+ * Their text is also the oracle cache's "query/result format".
+ */
+function daySelect(shPlatform: ShPlatform, day: string, ids: string[]): string {
   for (const id of ids)
     if (!SAFE_ID.test(id)) throw new Error("unsafe channel id");
   const [y, m, d] = day.split("-");
@@ -1357,7 +1407,7 @@ function dayQuery(
          FROM read_csv('${glob}', header=true,
            types={'user_id':'VARCHAR','game':'VARCHAR','game_airtime_minutes':'VARCHAR','viewership':'VARCHAR'})`;
   const idList = ids.map((id) => `'${id}'`).join(", ");
-  return `${preamble(scratch)}
+  return `
     SELECT to_json({f: count(*)})::VARCHAR FROM glob('${glob}');
     SELECT to_json({
              u: user_id,
@@ -1368,6 +1418,15 @@ function dayQuery(
            })::VARCHAR
     FROM (${source}) WHERE user_id IN (${idList});
     SELECT '${SENTINEL}';`;
+}
+
+function dayQuery(
+  shPlatform: ShPlatform,
+  day: string,
+  ids: string[],
+  scratch: string,
+): string {
+  return `${preamble(scratch)}${daySelect(shPlatform, day, ids)}`;
 }
 
 /**
@@ -1541,22 +1600,61 @@ function sourceFingerprint(
     .digest("hex");
 }
 
-async function listedFingerprint(
+/** Attempts per listing and per platform-day read, and the waits between them. */
+const MAX_ATTEMPTS = 3;
+const RETRY_BACKOFF_MS = [10_000, 30_000];
+
+/**
+ * A network or IO failure worth another attempt. Anything about the query,
+ * the data, the credentials or a missing object is not.
+ */
+function isTransient(error: string): boolean {
+  // Object URLs carry dates and hex ids that look like anything.
+  const text = error.replace(/\b(https?|s3):\/\/[^\s'"]+/g, "URL");
+  if (
+    /Parser Error|Binder Error|Catalog Error|Conversion Error|Invalid Input Error|Permission|Secret|credential|Access ?Denied|Forbidden|Unauthorized|ExpiredToken|InvalidAccessKeyId|SignatureDoesNotMatch|NoSuchKey|NoSuchBucket|No files found|HTTP (400|401|403|404)|unreadable output row|could not run|Extension/i.test(
+      text,
+    )
+  )
+    return false;
+  return /IO Error|timed? ?out|Timeout|Connection|ECONN|EPIPE|ENOTFOUND|EAI_AGAIN|ENETUNREACH|EHOSTUNREACH|socket|network|SSL|TLS|reset by peer|partial file|Could not (connect|resolve)|Couldn't|Failure when (receiving|sending)|SlowDown|HTTP (408|429|5\d\d)|InternalError|ServiceUnavailable|RequestTimeout|Throttl/i.test(
+    text,
+  );
+}
+
+const sleep = (ms: number) => new Promise((done) => setTimeout(done, ms));
+
+type DayListing = { channel: S3Object[]; game: S3Object[] };
+
+/** Both prefixes of a platform-day as they are now, a transient failure retried. */
+async function listDay(
   list: ListObjects,
   shPlatform: ShPlatform,
   day: string,
-): Promise<{ value: string } | { error: string }> {
-  try {
-    return {
-      value: sourceFingerprint(
-        await list(channelPrefix(shPlatform, day)),
-        await list(gamePrefix(shPlatform, day)),
-      ),
-    };
-  } catch (error) {
-    return { error: `listing failed: ${redact(error)}` };
+  backoffMs: number[],
+): Promise<DayListing | { error: string }> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return {
+        channel: await list(channelPrefix(shPlatform, day)),
+        game: await list(gamePrefix(shPlatform, day)),
+      };
+    } catch (error) {
+      const why = `listing failed: ${redact(error)}`;
+      if (attempt >= MAX_ATTEMPTS || !isTransient(why)) return { error: why };
+      log(
+        `${shPlatform} ${day} listing attempt ${attempt}/${MAX_ATTEMPTS} failed, retrying — ${why.split("\n")[0]}`,
+      );
+      await sleep(backoffMs[attempt - 1] ?? 0);
+    }
   }
 }
+
+/** Every listed object's name, size and ETag, in a fixed order. */
+const canonicalListing = (l: DayListing): [string, number, string][] =>
+  [...l.channel, ...l.game]
+    .map((o): [string, number, string] => [o.key, o.size, o.etag])
+    .sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
 
 /**
  * ListObjectsV2 only (no object is read), with the same AWS profile, through
@@ -1645,17 +1743,282 @@ function rowMinutes(
   return { bits, distinct, why: null };
 }
 
+// --- One platform-day: from the oracle cache, or from S3 with retries.
+
+/** One row as DuckDB returned it (dayQuery); validated when it is applied. */
+type RawRow = { u: string; g: string; a: unknown; n: unknown; t: unknown };
+type DayRead = {
+  status: "ok" | "missing" | "error";
+  error: string | null;
+  rows: RawRow[];
+  globFiles: number | null;
+  attempts: number;
+};
+
+/**
+ * Reads one platform-day. Each attempt collects into its own buffer, and only
+ * a complete attempt's rows are returned: a failed or partial read leaves
+ * nothing behind.
+ */
+async function readDay(
+  args: Args,
+  shPlatform: ShPlatform,
+  day: string,
+  ids: string[],
+  backoffMs: number[],
+): Promise<DayRead> {
+  for (let attempt = 1; ; attempt++) {
+    const rows: RawRow[] = [];
+    let globFiles: number | null = null;
+    const result = await runDuckDb(
+      args.duckdb,
+      (scratch) => dayQuery(shPlatform, day, ids, scratch),
+      args.fileTimeoutMs,
+      (raw) => {
+        const row = raw as { f?: unknown; u?: unknown; g?: unknown };
+        if (typeof row.f === "number") {
+          globFiles = row.f;
+          return;
+        }
+        if (typeof row.u !== "string" || typeof row.g !== "string")
+          throw new Error("row without user_id or game");
+        rows.push(raw as RawRow);
+      },
+    );
+    if (result.status === "ok")
+      return { ...result, rows, globFiles, attempts: attempt };
+    const why = result.error ?? "";
+    if (
+      result.status !== "error" ||
+      attempt >= MAX_ATTEMPTS ||
+      !isTransient(why)
+    )
+      return { ...result, rows: [], globFiles, attempts: attempt };
+    log(
+      `${shPlatform} ${day} read attempt ${attempt}/${MAX_ATTEMPTS} failed, retrying — ${why.split("\n")[0]}`,
+    );
+    await sleep(backoffMs[attempt - 1] ?? 0);
+  }
+}
+
+/** A count from DuckDB's JSON (a number or a numeric string) as a safe integer >= 0, else null. */
+function parseCount(value: unknown): number | null {
+  const n =
+    typeof value === "string" && /^\d+$/.test(value) ? Number(value) : value;
+  return typeof n === "number" && Number.isSafeInteger(n) && n >= 0 ? n : null;
+}
+
+/**
+ * The validation of one raw row: its airtime and minute bitmap, or why it is
+ * unusable. Used both to score a row and to decide what may be cached.
+ */
+function checkRow(
+  row: RawRow,
+  dayStartSec: number,
+):
+  | { airtime: number; bits: Uint8Array; distinct: number; why: null }
+  | { airtime: number | null; distinct: number; why: string } {
+  const airtime = parseAirtime(row.a);
+  if (airtime === null)
+    return {
+      airtime,
+      distinct: 0,
+      why: "airtime missing or not a whole number of minutes",
+    };
+  const samples = Array.isArray(row.t) ? (row.t as unknown[]) : null;
+  if (samples === null || Number(row.n) < 0)
+    return {
+      airtime,
+      distinct: 0,
+      why: "viewership missing or unparseable",
+    };
+  // `n` is len(viewership) and `t` maps that same list one to one (nulls
+  // kept, [] for an empty one), so they differ only if the row was damaged.
+  if (parseCount(row.n) !== samples.length)
+    return {
+      airtime,
+      distinct: 0,
+      why: "sample count missing or different from the number of timestamps",
+    };
+  return { airtime, ...rowMinutes(samples, dayStartSec, airtime) };
+}
+
+/**
+ * Why the rows of a platform-day must not be cached (or reused), or null: a
+ * malformed row, an id that was not asked for, two rows for one channel and
+ * game, or an unusable row. These say the READ may be bad. Our database is
+ * deliberately not consulted: a complete, listing-verified read that
+ * disagrees with it is usually a real import gap (e.g. a channel linked after
+ * the import), downloading it again would not change it, and reconcile
+ * compares cached rows with the database on every run, so it is still
+ * reported and still exits 1.
+ */
+function rowsProblem(rows: unknown, ids: string[], day: string): string | null {
+  if (!Array.isArray(rows)) return "no row list";
+  const asked = new Set(ids);
+  const seen = new Set<string>();
+  const dayStartSec = Date.parse(`${day}T00:00:00Z`) / 1000;
+  for (const row of rows as (RawRow | null)[]) {
+    if (typeof row?.u !== "string" || typeof row.g !== "string")
+      return "a malformed row";
+    if (!asked.has(row.u))
+      return "a row for a channel id that was not asked for";
+    const rowKey = JSON.stringify([row.u, row.g]);
+    if (seen.has(rowKey)) return "two rows for one channel and game";
+    seen.add(rowKey);
+    const { why } = checkRow(row, dayStartSec);
+    if (why !== null) return `an unusable row (${why})`;
+  }
+  return null;
+}
+
+/** Raise when the meaning of a cache entry changes without the query changing. */
+const CACHE_VERSION = 1;
+type CacheKey = {
+  format: string;
+  platform: ShPlatform;
+  day: string;
+  /** The channel ids asked for, sorted. */
+  ids: string[];
+  /** canonicalListing of the live prefixes. */
+  listing: [string, number, string][];
+};
+type CacheEntry = CacheKey & { globFiles: number; rows: RawRow[] };
+
+const sha1 = (text: string) => createHash("sha1").update(text).digest("hex");
+
+function cacheKey(
+  shPlatform: ShPlatform,
+  day: string,
+  ids: string[],
+  listing: DayListing,
+): CacheKey {
+  return {
+    format: sha1(
+      `${CACHE_VERSION}\n${daySelect(shPlatform, "0000-00-00", [])}`,
+    ),
+    platform: shPlatform,
+    day,
+    ids: [...ids].sort(),
+    listing: canonicalListing(listing),
+  };
+}
+
+const cachePath = (dir: string, key: CacheKey) =>
+  join(dir, `${key.platform}_${key.day}.json`);
+
+/**
+ * The entry, only if it is intact and was made with this format, for this
+ * platform-day and these ids, from files that are still exactly the listed
+ * ones. Anything else (absent, corrupt, stale) is a miss.
+ */
+function readCache(dir: string, key: CacheKey): CacheEntry | null {
+  const path = cachePath(dir, key);
+  try {
+    if (!existsSync(path)) return null;
+    const file = JSON.parse(readFileSync(path, "utf8")) as {
+      digest?: unknown;
+      entry?: CacheEntry;
+    };
+    const entry = file.entry;
+    if (!entry || file.digest !== sha1(JSON.stringify(entry)))
+      throw new Error("digest mismatch");
+    const stale = (
+      ["format", "platform", "day", "ids", "listing"] as const
+    ).find((k) => JSON.stringify(entry[k]) !== JSON.stringify(key[k]));
+    if (stale) {
+      log(
+        `${key.platform} ${key.day} cached entry is stale (${stale} differs), reading again`,
+      );
+      return null;
+    }
+    if (!Number.isInteger(entry.globFiles) || entry.globFiles <= 0)
+      throw new Error("unexpected shape");
+    const problem = rowsProblem(entry.rows, key.ids, key.day);
+    if (problem) {
+      log(
+        `${key.platform} ${key.day} cached entry holds ${problem}, reading again`,
+      );
+      return null;
+    }
+    return entry;
+  } catch {
+    log(`${key.platform} ${key.day} cache entry unusable, reading again`);
+    return null;
+  }
+}
+
+/**
+ * Atomic (temp file + rename), owner-only. The temp file is created
+ * exclusively ("wx": an existing path or symlink is never opened) under a
+ * random name, and only a file this call created is ever removed. A failed
+ * write only loses the cache.
+ */
+function writeCache(
+  dir: string,
+  key: CacheKey,
+  globFiles: number,
+  rows: RawRow[],
+  tempSuffix: () => string = () => randomBytes(12).toString("hex"),
+): void {
+  const path = cachePath(dir, key);
+  let created: string | null = null;
+  try {
+    const entry: CacheEntry = { ...key, globFiles, rows };
+    const body = JSON.stringify({
+      digest: sha1(JSON.stringify(entry)),
+      entry,
+    });
+    for (let attempt = 1; created === null; attempt++) {
+      const tmp = `${path}.${tempSuffix()}.tmp`;
+      let fd: number;
+      try {
+        fd = openSync(tmp, "wx", 0o600);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "EEXIST" && attempt < 5)
+          continue;
+        throw error;
+      }
+      created = tmp;
+      try {
+        writeFileSync(fd, body);
+      } finally {
+        closeSync(fd);
+      }
+    }
+    renameSync(created, path);
+  } catch (error) {
+    if (created) rmSync(created, { force: true });
+    log(`${key.platform} ${key.day} could not be cached: ${redact(error)}`);
+  }
+}
+
 async function readOracle(
   args: Args,
   plan: Plan,
   list: ListObjects,
+  cohortIn: CohortFile | null = null,
+  backoffMs: number[] = RETRY_BACKOFF_MS,
 ): Promise<Oracle> {
+  // What scoring uses: the channels of the creators in the plan.
   const idsByPlatform = new Map<ShPlatform, Set<string>>();
   for (const c of plan.creators) {
     for (const ch of c.channels) {
       const set = idsByPlatform.get(ch.shPlatform) ?? new Set<string>();
       set.add(ch.userId);
       idsByPlatform.set(ch.shPlatform, set);
+    }
+  }
+  // What is asked of S3: with --cohort-in also every channel of the cohort
+  // file, so that a creator dropped by one code version does not change the
+  // query (and so the cache). Their rows are set aside below.
+  const askedByPlatform = new Map<ShPlatform, Set<string>>(
+    [...idsByPlatform].map(([p, ids]) => [p, new Set(ids)]),
+  );
+  for (const c of cohortIn?.creators ?? []) {
+    for (const ch of c.channels) {
+      const shPlatform = FILE_PLATFORM[ch.platform];
+      if (shPlatform) askedByPlatform.get(shPlatform)?.add(ch.userId);
     }
   }
   const oracle: Oracle = {
@@ -1674,163 +2037,174 @@ async function readOracle(
       tasks.push({ shPlatform, day: dayKeyOf(day) });
   }
 
+  /** Adds one row of a completely read platform-day. */
+  const applyRow = (shPlatform: ShPlatform, day: string, row: RawRow) => {
+    const internal = INTERNAL_PLATFORM[shPlatform];
+    const dayStartSec = Date.parse(`${day}T00:00:00Z`) / 1000;
+    const channel = `${internal}:${row.u}`;
+    // The catalog game this name resolves to, as popular-games.ts L705-716
+    // ("" for the blank game, which the service does not serve).
+    const { key: gameKey, name: gameName } = plan.resolveGame(row.g, internal);
+    const checked = checkRow(row, dayStartSec);
+    const { airtime } = checked;
+    if (airtime === null) {
+      oracle.incompleteRows.push({
+        channel,
+        day,
+        game: row.g,
+        gameKey,
+        airtime: null,
+        distinct: checked.distinct,
+        why: checked.why ?? "",
+      });
+      return;
+    }
+    // What S3 holds per channel, day and game: compared with our database.
+    const perDay =
+      oracle.s3Games.get(channel) ?? new Map<string, Map<string, number>>();
+    oracle.s3Games.set(channel, perDay);
+    const perGame = perDay.get(day) ?? new Map<string, number>();
+    perDay.set(day, perGame);
+    perGame.set(gameKey, (perGame.get(gameKey) ?? 0) + airtime);
+
+    // EVERY row is validated on its raw samples, before any merging and
+    // before the blank game is set aside: an invalid blank row makes the
+    // creator unusable like any other game.
+    if (checked.why !== null) {
+      oracle.incompleteRows.push({
+        channel,
+        day,
+        game: row.g,
+        gameKey,
+        airtime,
+        distinct: checked.distinct,
+        why: checked.why,
+      });
+      return;
+    }
+    // The channel's whole live day: the minutes of ALL its rows, blank included.
+    const unionDays =
+      oracle.dayUnion.get(channel) ?? new Map<string, Uint8Array>();
+    oracle.dayUnion.set(channel, unionDays);
+    const union = unionDays.get(day) ?? new Uint8Array(BITMAP_BYTES);
+    unionDays.set(day, union);
+    for (let i = 0; i < BITMAP_BYTES; i++) union[i]! |= checked.bits[i]!;
+    if (gameKey === "") {
+      // Not served: outside both sides of the score.
+      oracle.blank.set(channel, (oracle.blank.get(channel) ?? 0) + airtime);
+      return;
+    }
+    if (!oracle.display.has(gameKey)) oracle.display.set(gameKey, gameName);
+    const games =
+      oracle.byChannel.get(channel) ?? new Map<string, Map<string, DayEntry>>();
+    oracle.byChannel.set(channel, games);
+    const daysOfGame = games.get(gameKey) ?? new Map<string, DayEntry>();
+    games.set(gameKey, daysOfGame);
+    const entry = daysOfGame.get(day) ?? {
+      bits: new Uint8Array(BITMAP_BYTES),
+      airtimeSum: 0,
+    };
+    daysOfGame.set(day, entry);
+    entry.airtimeSum += airtime;
+    for (let i = 0; i < BITMAP_BYTES; i++) entry.bits[i]! |= checked.bits[i]!;
+  };
+
   let next = 0;
   let finished = 0;
   const worker = async () => {
     for (;;) {
       const task = tasks[next++];
       if (!task) return;
-      const ids = [...idsByPlatform.get(task.shPlatform)!];
-      const known = new Set(ids);
-      const internal = INTERNAL_PLATFORM[task.shPlatform];
-      const dayStartSec = Date.parse(`${task.day}T00:00:00Z`) / 1000;
-      let rows = 0;
-      let globFiles: number | null = null;
+      const { shPlatform, day } = task;
+      const asked = askedByPlatform.get(shPlatform)!;
+      const planIds = idsByPlatform.get(shPlatform)!;
+      const ids = [...asked];
       const started = Date.now();
-      // The prefixes are listed before and after the read: a file replaced
-      // in between would change the fingerprint.
-      const listedBefore = await listedFingerprint(
-        list,
-        task.shPlatform,
-        task.day,
-      );
-      const result = await runDuckDb(
-        args.duckdb,
-        (scratch) => dayQuery(task.shPlatform, task.day, ids, scratch),
-        args.fileTimeoutMs,
-        (raw) => {
-          const row = raw as {
-            f?: unknown;
-            u?: unknown;
-            g?: unknown;
-            a?: unknown;
-            n?: unknown;
-            t?: unknown;
+      let read: DayRead;
+      let source: FileRun["source"] = "read";
+      let fingerprint: string | null = null;
+      let fingerprintWhy: string | null = null;
+      let key: CacheKey | null = null;
+      // The prefixes are listed now, cached or not: it is what the database's
+      // fingerprint and the cache entry are both checked against.
+      const listed = await listDay(list, shPlatform, day, backoffMs);
+      if ("error" in listed) {
+        // The day could not be verified, so nothing is downloaded.
+        fingerprintWhy = listed.error;
+        read = {
+          status: "error",
+          error: listed.error,
+          rows: [],
+          globFiles: null,
+          attempts: 0,
+        };
+      } else {
+        fingerprint = sourceFingerprint(listed.channel, listed.game);
+        key = cacheKey(shPlatform, day, ids, listed);
+        const hit = args.oracleCache ? readCache(args.oracleCache, key) : null;
+        if (hit) {
+          source = "cache";
+          read = {
+            status: "ok",
+            error: null,
+            rows: hit.rows,
+            globFiles: hit.globFiles,
+            attempts: 0,
           };
-          if (typeof row.f === "number") {
-            globFiles = row.f;
-            return;
+        } else {
+          read = await readDay(args, shPlatform, day, ids, backoffMs);
+          if (read.status === "ok") {
+            // Listed again: a file replaced during the read would differ.
+            const after = await listDay(list, shPlatform, day, backoffMs);
+            if ("error" in after) fingerprintWhy = after.error;
+            else if (
+              JSON.stringify(canonicalListing(after)) !==
+              JSON.stringify(key.listing)
+            )
+              fingerprintWhy = "the prefix changed while it was read";
           }
-          if (typeof row.u !== "string" || typeof row.g !== "string")
-            throw new Error("row without user_id or game");
-          rows += 1;
-          if (!known.has(row.u)) {
-            oracle.unexpectedIds += 1;
-            return;
-          }
-          const channel = `${internal}:${row.u}`;
-          // The catalog game this name resolves to, as popular-games.ts L705-716
-          // ("" for the blank game, which the service does not serve).
-          const { key: gameKey, name: gameName } = plan.resolveGame(
-            row.g,
-            internal,
-          );
-          const airtime = parseAirtime(row.a);
-          if (airtime === null) {
-            oracle.incompleteRows.push({
-              channel,
-              day: task.day,
-              game: row.g,
-              gameKey,
-              airtime: null,
-              distinct: 0,
-              why: "airtime missing or not a whole number of minutes",
-            });
-            return;
-          }
-          // What S3 holds per channel, day and game: compared with our database.
-          const perDay =
-            oracle.s3Games.get(channel) ??
-            new Map<string, Map<string, number>>();
-          oracle.s3Games.set(channel, perDay);
-          const perGame = perDay.get(task.day) ?? new Map<string, number>();
-          perDay.set(task.day, perGame);
-          perGame.set(gameKey, (perGame.get(gameKey) ?? 0) + airtime);
-
-          // EVERY row is validated on its raw samples, before any merging and
-          // before the blank game is set aside: an invalid blank row makes the
-          // creator unusable like any other game.
-          const samples = Array.isArray(row.t) ? (row.t as unknown[]) : null;
-          const checked: ReturnType<typeof rowMinutes> =
-            samples === null || Number(row.n) < 0
-              ? { distinct: 0, why: "viewership missing or unparseable" }
-              : rowMinutes(samples, dayStartSec, airtime);
-          if (checked.why !== null) {
-            oracle.incompleteRows.push({
-              channel,
-              day: task.day,
-              game: row.g,
-              gameKey,
-              airtime,
-              distinct: checked.distinct,
-              why: checked.why,
-            });
-            return;
-          }
-          // The channel's whole live day: the minutes of ALL its rows, blank included.
-          const unionDays =
-            oracle.dayUnion.get(channel) ?? new Map<string, Uint8Array>();
-          oracle.dayUnion.set(channel, unionDays);
-          const union = unionDays.get(task.day) ?? new Uint8Array(BITMAP_BYTES);
-          unionDays.set(task.day, union);
-          for (let i = 0; i < BITMAP_BYTES; i++) union[i]! |= checked.bits[i]!;
-          if (gameKey === "") {
-            // Not served: outside both sides of the score.
-            oracle.blank.set(
-              channel,
-              (oracle.blank.get(channel) ?? 0) + airtime,
-            );
-            return;
-          }
-          if (!oracle.display.has(gameKey))
-            oracle.display.set(gameKey, gameName);
-          const games =
-            oracle.byChannel.get(channel) ??
-            new Map<string, Map<string, DayEntry>>();
-          oracle.byChannel.set(channel, games);
-          const daysOfGame = games.get(gameKey) ?? new Map<string, DayEntry>();
-          games.set(gameKey, daysOfGame);
-          const entry = daysOfGame.get(task.day) ?? {
-            bits: new Uint8Array(BITMAP_BYTES),
-            airtimeSum: 0,
-          };
-          daysOfGame.set(task.day, entry);
-          entry.airtimeSum += airtime;
-          for (let i = 0; i < BITMAP_BYTES; i++)
-            entry.bits[i]! |= checked.bits[i]!;
-        },
-      );
-      const listedAfter = await listedFingerprint(
-        list,
-        task.shPlatform,
-        task.day,
-      );
-      const fingerprintWhy =
-        "error" in listedBefore
-          ? listedBefore.error
-          : "error" in listedAfter
-            ? listedAfter.error
-            : listedBefore.value !== listedAfter.value
-              ? "the prefix changed while it was read"
-              : null;
+        }
+      }
+      if (fingerprintWhy !== null) fingerprint = null;
+      if (read.status === "ok") {
+        for (const row of read.rows) {
+          if (!asked.has(row.u)) oracle.unexpectedIds += 1;
+          else if (planIds.has(row.u)) applyRow(shPlatform, day, row);
+        }
+      }
       const run: FileRun = {
-        shPlatform: task.shPlatform,
-        day: task.day,
-        status: result.status,
-        error: result.error,
-        rows,
-        globFiles,
-        fingerprint:
-          fingerprintWhy === null && "value" in listedBefore
-            ? listedBefore.value
-            : null,
+        shPlatform,
+        day,
+        status: read.status,
+        error: read.error,
+        rows: read.rows.length,
+        globFiles: read.globFiles,
+        fingerprint,
         fingerprintWhy,
+        source,
+        attempts: read.attempts,
         seconds: Math.round((Date.now() - started) / 1000),
       };
       oracle.files.push(run);
+      // Cached only when the day passes the platform-day checks (the read, the
+      // import record's status, file count and fingerprint) and its rows are
+      // sound. NOT gated on the per-channel comparison with our database: see
+      // rowsProblem.
+      if (
+        args.oracleCache &&
+        source === "read" &&
+        key &&
+        run.globFiles !== null &&
+        platformDayIssue(run, plan.imports.get(`${shPlatform} ${day}`)) === null
+      ) {
+        const problem = rowsProblem(read.rows, ids, day);
+        if (problem)
+          log(`${shPlatform} ${day} not cached: it holds ${problem}`);
+        else writeCache(args.oracleCache, key, run.globFiles, read.rows);
+      }
       finished += 1;
       log(
-        `${task.shPlatform} ${task.day} ${run.status} ${rows} rows, ${globFiles ?? "?"} files ${run.seconds}s (${finished}/${tasks.length})${run.error ? ` — ${run.error.split("\n")[0]}` : ""}`,
+        `${shPlatform} ${day} ${run.status} ${run.rows} rows, ${run.globFiles ?? "?"} files ${run.seconds}s ${source === "cache" ? "[cache]" : `[read, attempts ${run.attempts}]`} (${finished}/${tasks.length})${run.error ? ` — ${run.error.split("\n")[0]}` : ""}`,
       );
     }
   };
@@ -1863,6 +2237,37 @@ type Completeness = {
   idleChannelDays: number;
 };
 
+/** Why a platform-day cannot be taken as complete, or null. */
+function platformDayIssue(
+  file: FileRun | undefined,
+  rec: ImportRecord | undefined,
+): string | null {
+  if (!file) return "file not read";
+  if (file.status !== "ok")
+    return `file ${file.status}: ${file.error?.split("\n")[0] ?? ""}`;
+  if (!rec) return "no profile_game import record";
+  if (rec.status !== "completed") return `import ${rec.status}`;
+  // Both counts must exist, be positive whole numbers, and agree: a record
+  // without a count (older import) or an unread prefix proves nothing.
+  if (rec.files === null) return "the import record has no usable file count";
+  if (
+    file.globFiles === null ||
+    !Number.isInteger(file.globFiles) ||
+    file.globFiles <= 0
+  )
+    return "no positive file count from the S3 prefix";
+  if (rec.files !== file.globFiles)
+    return `S3 prefix holds ${file.globFiles} files, the import recorded ${rec.files}`;
+  if (file.fingerprint === null)
+    return `no source fingerprint from S3: ${file.fingerprintWhy ?? "unknown"}`;
+  if (rec.etag === null) return "the import record has no source fingerprint";
+  // The importer's own fingerprint (sha1 of key:etag of every file): a
+  // replaced file with the same count is caught here.
+  if (rec.etag !== file.fingerprint)
+    return "the S3 files differ from the ones imported (source fingerprint mismatch)";
+  return null;
+}
+
 function reconcile(plan: Plan, oracle: Oracle): Completeness {
   const out: Completeness = {
     gaps: new Map(),
@@ -1883,35 +2288,7 @@ function reconcile(plan: Plan, oracle: Oracle): Completeness {
   );
   for (const pd of [...platformDays].sort()) {
     const [shPlatform, day] = pd.split(" ") as [ShPlatform, string];
-    const file = fileOf.get(pd);
-    const rec = plan.imports.get(pd);
-    let issue: string | null = null;
-    if (!file) issue = "file not read";
-    else if (file.status !== "ok")
-      issue = `file ${file.status}: ${file.error?.split("\n")[0] ?? ""}`;
-    else if (!rec) issue = "no profile_game import record";
-    else if (rec.status !== "completed") issue = `import ${rec.status}`;
-    // Both counts must exist, be positive whole numbers, and agree: a record
-    // without a count (older import) or an unread prefix proves nothing.
-    else if (rec.files === null)
-      issue = "the import record has no usable file count";
-    else if (
-      file.globFiles === null ||
-      !Number.isInteger(file.globFiles) ||
-      file.globFiles <= 0
-    ) {
-      issue = "no positive file count from the S3 prefix";
-    } else if (rec.files !== file.globFiles) {
-      issue = `S3 prefix holds ${file.globFiles} files, the import recorded ${rec.files}`;
-    } else if (file.fingerprint === null)
-      issue = `no source fingerprint from S3: ${file.fingerprintWhy ?? "unknown"}`;
-    else if (rec.etag === null)
-      issue = "the import record has no source fingerprint";
-    // The importer's own fingerprint (sha1 of key:etag of every file): a
-    // replaced file with the same count is caught here.
-    else if (rec.etag !== file.fingerprint)
-      issue =
-        "the S3 files differ from the ones imported (source fingerprint mismatch)";
+    const issue = platformDayIssue(fileOf.get(pd), plan.imports.get(pd));
     if (issue) {
       out.platformDayIssues.push({ shPlatform, day, issue });
       bad.add(pd);
@@ -2340,7 +2717,7 @@ function markdown(
   out.push(
     plan.source === "cohort-in"
       ? `Cohort: replayed from \`${plan.cohortPath}\` (created ${plan.cohortCreatedAt}).\n`
-      : `Cohort: selected now from live_metrics day ${plan.liveDate}${args.cohortOut ? `; written to \`${args.cohortOut}\`` : " (not saved: no --cohort-out)"}.\n`,
+      : `Cohort: selected now from live_metrics day ${plan.liveDate}${!args.cohortOut ? " (not saved: no --cohort-out)" : plan.cohortWritten ? `; written to \`${args.cohortOut}\`` : `; NOT written to \`${args.cohortOut}\` (the target was not met)`}.\n`,
   );
   if (v.fatal) {
     out.push(
@@ -2574,6 +2951,10 @@ function markdown(
   // ----------------------------------------------------------- completeness
   out.push("## Completeness\n");
   const read = oracle.files.filter((f) => f.status === "ok").length;
+  const cached = oracle.files.filter((f) => f.source === "cache").length;
+  out.push(
+    `- From the oracle cache: ${cached} platform-days; read from S3 in this run: ${oracle.files.length - cached}.`,
+  );
   out.push(
     `- Platform-day files read in full: ${read} of ${oracle.files.length}; rows returned for the cohort: ${oracle.files.reduce((a, f) => a + f.rows, 0)}; ids outside the cohort: ${oracle.unexpectedIds}.`,
   );
@@ -2592,6 +2973,20 @@ function markdown(
   );
   out.push(
     `- Blank-game rows (not served; outside both sides): ${oracle.blank.size} channels, ${[...oracle.blank.values()].reduce((a, b) => a + b, 0)} min.\n`,
+  );
+  out.push("### Platform-day files\n");
+  out.push(
+    table(
+      ["platform", "day", "source", "read attempts", "status", "rows"],
+      oracle.files.map((f) => [
+        f.shPlatform,
+        f.day,
+        f.source,
+        f.attempts,
+        f.status,
+        f.rows,
+      ]),
+    ),
   );
   if (completeness.platformDayIssues.length > 0) {
     out.push("### Platform-days not verified complete\n");
@@ -2753,6 +3148,8 @@ async function main() {
         `--cohort-out: ${args.cohortOut} exists or its directory does not`,
       );
     }
+    if (args.oracleCache)
+      mkdirSync(args.oracleCache, { recursive: true, mode: 0o700 });
     // Fail first on a missing DuckDB, extension or S3 secret, before any slow work.
     await preflightDuckDb(args.duckdb);
   } catch (error) {
@@ -2809,6 +3206,7 @@ async function main() {
         JSON.stringify(cohortFileOf(plan, args), null, 2) + "\n",
         { flag: "wx" },
       );
+      plan.cohortWritten = true;
       log(`cohort written to ${args.cohortOut}`);
     }
   }
@@ -2824,7 +3222,7 @@ async function main() {
   let lister: Awaited<ReturnType<typeof openS3Lister>> | null = null;
   try {
     lister = await openS3Lister();
-    oracle = await readOracle(args, plan, lister.list);
+    oracle = await readOracle(args, plan, lister.list, cohortIn);
   } catch (error) {
     console.error(`[popular-games-sweep] ${redact(error)}`);
     process.exitCode = 1;
