@@ -12,6 +12,7 @@ import {
   loadGameNameSources,
   normalizePopularGameName,
 } from "./streamhatchet/game-names";
+import { exactMinuteIntervals } from "./streamhatchet/minute-intervals";
 
 export { normalizePopularGameName };
 
@@ -29,9 +30,18 @@ type PopularGameContribution = {
   sessionCount: number;
   observationCount: number;
   estimated: boolean;
-  /** Daily rollup rows only: the UTC day and the channel they describe. */
+  /**
+   * The UTC day the row counts on. Daily rows (file, rollups) also name
+   * their channel and are made overlap-free per day; sessions and snapshots
+   * name none and count in full.
+   */
   dayKey?: string;
   channelKey?: string;
+  /**
+   * Channel and game file rows only: the minutes of the day the channel had
+   * the game, when stored and adding up to airtimeMinutes.
+   */
+  minuteIntervals?: DayIntervals | null;
 };
 
 /** Minute ranges from 00:00Z of one UTC day. */
@@ -146,20 +156,33 @@ export function liveIntervalsByDayAndChannel(
  * Scales the daily rollup contributions of a game down to its overlap-free
  * airtime, day by day. Call once names are final, so two spellings of one
  * game on two channels are seen as the same game.
+ *
+ * When every row of the game's day has its minutes (the file's
+ * minuteIntervals), the airtime is their exact union, as Stream Hatchet BI's
+ * Combined view counts it (AlphaKep's Rocket League, 2026-11-19: Twitch 445
+ * and YouTube 342 minutes are 523 together; the estimate gave 445).
+ * Otherwise it is estimated (overlapFreeGameAirtime), also when a session or
+ * snapshot has the game that day: they count in full and have no minutes,
+ * so the day as a whole cannot be exact.
  */
 export function removeGameAirtimeOverlap(
   contributions: PopularGameContribution[],
   liveByDayAndChannel: Map<string, DayIntervals>,
 ): void {
   const groups = new Map<string, PopularGameContribution[]>();
+  const withUntimedRows = new Set<string>();
   for (const contribution of contributions) {
-    if (!contribution.dayKey || !contribution.channelKey) continue;
+    if (!contribution.dayKey) continue;
     const key = `${contribution.dayKey}\u0000${normalizePopularGameName(contribution.gameName)}`;
+    if (!contribution.channelKey) {
+      withUntimedRows.add(key);
+      continue;
+    }
     const group = groups.get(key) ?? [];
     group.push(contribution);
     groups.set(key, group);
   }
-  for (const group of groups.values()) {
+  for (const [key, group] of groups) {
     const minutesByChannel = new Map<string, number>();
     for (const c of group) {
       minutesByChannel.set(
@@ -171,12 +194,16 @@ export function removeGameAirtimeOverlap(
     const dayKey = group[0]!.dayKey!;
     const sum = group.reduce((total, c) => total + c.airtimeMinutes, 0);
     if (sum <= 0) continue;
-    const airtime = overlapFreeGameAirtime(
-      [...minutesByChannel].map(([channelKey, airtimeMinutes]) => ({
-        airtimeMinutes,
-        live: liveByDayAndChannel.get(`${dayKey} ${channelKey}`) ?? [],
-      })),
-    );
+    const exact =
+      !withUntimedRows.has(key) && group.every((c) => c.minuteIntervals);
+    const airtime = exact
+      ? totalMinutes(mergeIntervals(group.flatMap((c) => c.minuteIntervals!)))
+      : overlapFreeGameAirtime(
+          [...minutesByChannel].map(([channelKey, airtimeMinutes]) => ({
+            airtimeMinutes,
+            live: liveByDayAndChannel.get(`${dayKey} ${channelKey}`) ?? [],
+          })),
+        );
     const factor = airtime / sum;
     for (const c of group) c.airtimeMinutes *= factor;
   }
@@ -544,6 +571,7 @@ export async function getPopularGames(
         gameName: true,
         airtimeMinutes: true,
         minutesWatched: true,
+        minuteIntervals: true,
       },
     }),
     prisma.shChannelDaily.findMany({
@@ -611,6 +639,7 @@ export async function getPopularGames(
       },
       select: {
         platform: true,
+        snapshotAt: true,
         extendedMetrics: true,
       },
     }),
@@ -645,6 +674,11 @@ export async function getPopularGames(
         estimated: false,
         dayKey: row.date.toISOString().slice(0, 10),
         channelKey: `${platform}:${row.platformUserId}`,
+        // Only minutes that add up to the row's airtime count as exact.
+        minuteIntervals: exactMinuteIntervals(
+          row.minuteIntervals,
+          row.airtimeMinutes,
+        ).intervals,
       },
     ];
   });
@@ -685,6 +719,8 @@ export async function getPopularGames(
       sessionCount: 1,
       observationCount: 0,
       estimated: false,
+      // Counted whole on the day it began (see the query above).
+      dayKey: session.streamBeginsAt.toISOString().slice(0, 10),
     });
   }
 
@@ -696,7 +732,12 @@ export async function getPopularGames(
       continue;
     }
     const contribution = snapshotToPopularGameContribution(snapshot);
-    if (contribution) contributions.push(contribution);
+    if (contribution) {
+      contributions.push({
+        ...contribution,
+        dayKey: snapshot.snapshotAt.toISOString().slice(0, 10),
+      });
+    }
   }
 
   // SH files one game under several names (its own, the catalog's, the

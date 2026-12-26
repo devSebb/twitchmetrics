@@ -27,42 +27,126 @@
  *
  * Dry run by default: prints the day's totals and writes nothing.
  *
+ * One writing run at a time (--write): the daily job (sh-daily-sessions.yml)
+ * and any manual run take the same lease, an IngestionRun row of jobType
+ * "streamhatchet-profile-game" (services/streamhatchet/run-lease.ts). A run
+ * that starts while another holds it writes nothing and exits 1 ("Another
+ * run of the importer is writing", with who holds it and until when): start
+ * it again once that run has finished. A run that died holds it until it
+ * expires (2 h after its last renewal). A manual backfill is any --write run
+ * of this file from an up-to-date checkout (older code takes no lease):
+ *   npx tsx --env-file=apps/web/.env.local workers/streamhatchet-profile-game.ts \
+ *     --days 30 --force --write --series-days 45
+ *
+ * A day is written in one transaction of at most 60 minutes. A database
+ * hiccup is retried (each retry logged as "DB retry"), but a day's
+ * transaction only if it failed within 2 minutes: a longer one that fails
+ * fails the day, and the next run picks it up. "Day written" gives the
+ * attempts and the time of each step.
+ *
+ * --intervals-only fills ShChannelGameDaily.minuteIntervals on days already
+ * imported, without replacing them: only on days whose import completed from
+ * the files there now (others: "needs a full --force re-import"), only on
+ * stored rows whose airtime is the file's, and nothing else. Dry run unless
+ * --write; not with --force. Per day it logs the rows matched, updated,
+ * unchanged, skipped (airtime differs), invalid, and the file's rows with no
+ * stored row (channels linked after the import).
+ *
+ * --missing-rows-only adds, to days already imported, the ShChannelGameDaily
+ * and ShChannelDaily rows they lack: channels linked to a profile after the
+ * day was imported (the import keeps only channels we hold then). Same day
+ * rules as --intervals-only; the rows are built by the full import's own
+ * code, in one transaction per day, and only keys with no stored row are
+ * inserted. Nothing is updated or deleted; ShGameDaily (built from the game
+ * file, so already counting every channel), the series and the source
+ * marker are left alone. A key two file rows share is skipped. Dry run
+ * unless --write; not with --force or --intervals-only. Per day it logs the
+ * keys missing, rows inserted, duplicates, conflicts, attempts and timings.
+ *
  * Usage:
  *   npx tsx --env-file=apps/web/.env.local workers/streamhatchet-profile-game.ts --date 2026-11-24
  *   npx tsx --env-file=apps/web/.env.local workers/streamhatchet-profile-game.ts --days 3 --write
  *   npx tsx --env-file=apps/web/.env.local workers/streamhatchet-profile-game.ts \
  *     --platform twitch --start-date 2026-08-28 --end-date 2026-11-25 --write
+ *   npx tsx --env-file=apps/web/.env.local workers/streamhatchet-profile-game.ts \
+ *     --days 30 --intervals-only --write
+ *   npx tsx --env-file=apps/web/.env.local workers/streamhatchet-profile-game.ts \
+ *     --days 30 --missing-rows-only --write
  *
  * Flags:
  *   --platform twitch|kick|yt|all   default all
  *   --date D | --start-date A --end-date B | --days N (N days ending yesterday UTC, default 3)
  *   --write              store the day (otherwise dry run)
  *   --force              import again although the files have not changed
+ *   --intervals-only     only fill minuteIntervals on imported days (see above)
+ *   --missing-rows-only  only add the channel rows imported days lack (see above)
  *   --series-days N      keep the per-minute game series only for days within
  *                        N days of today (default 30)
  *   --profile P          AWS CLI profile (default streamhatchet-readonly;
  *                        "" = credentials from the environment, as on GitHub)
- *   --work-dir DIR       scratch directory (default /tmp/sh-profile-game)
+ *   --work-dir DIR       scratch directory (default: a new one under the OS temp dir)
  */
 
 import { PrismaClient, type Prisma } from "@prisma/client";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import {
-  createReadStream,
-  existsSync,
-  mkdirSync,
-  rmSync,
-  writeFileSync,
-} from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { canonicalProfileId } from "../apps/web/src/server/services/identity/canonical-profile";
+import {
+  channelDayRow,
+  channelGameMinuteIntervals,
+  channelGameRow,
+  epoch,
+  newMinuteIntervalCounts,
+  type ChannelDayLine,
+  type ChannelGameLine,
+  type MinuteIntervalCounts,
+} from "../apps/web/src/server/services/streamhatchet/profile-game-rows";
+import {
+  channelDaySql,
+  channelSource,
+  type ShPlatform,
+} from "../apps/web/src/server/services/streamhatchet/profile-game-channels";
+import {
+  insertJsonLines,
+  readLines,
+} from "../apps/web/src/server/services/streamhatchet/json-lines";
+import {
+  acquireLease,
+  LeaseLost,
+  type Lease,
+} from "../apps/web/src/server/services/streamhatchet/run-lease";
+import {
+  describeError,
+  recordDayFailure,
+  runDayTransaction,
+  withRetry as withDbRetry,
+} from "../apps/web/src/server/services/streamhatchet/db-retry";
+import {
+  applyIntervalUpdates,
+  countIntervalUpdates,
+  countKeysWithoutRow,
+  dayLockSql,
+  intervalsOnlyRefusal,
+  planIntervalRows,
+  storedText,
+  type FileRow,
+  type IntervalCounts,
+} from "../apps/web/src/server/services/streamhatchet/minute-interval-backfill";
+import {
+  applyMissingRows,
+  conflictingModes,
+  findAbsentKeys,
+  planMissingRows,
+} from "../apps/web/src/server/services/streamhatchet/missing-rows-backfill";
 
 const prisma = new PrismaClient();
 const args = process.argv.slice(2);
 
 const BUCKET = "streamhatchet-aggregations";
 const DATASET = "profile_game";
-type ShPlatform = "twitch" | "kick" | "yt";
 const ALL_PLATFORMS: ShPlatform[] = ["twitch", "kick", "yt"];
 /** Folder of the channel files, per platform. */
 const CHANNEL_FOLDER: Record<ShPlatform, string> = {
@@ -79,7 +163,6 @@ const OUR_PLATFORM: Record<ShPlatform, "twitch" | "kick" | "youtube"> = {
 /** A game keeps its per-minute series when it averaged this many viewers. */
 const SERIES_MIN_MINUTES_WATCHED = 10 * 1440;
 const INSERT_BATCH = 2000;
-const DB_MAX_RETRIES = 5;
 
 function argValue(name: string): string | undefined {
   const i = args.indexOf(name);
@@ -96,8 +179,16 @@ function log(message: string, data?: Record<string, unknown>) {
 
 const write = args.includes("--write");
 const force = args.includes("--force");
+const intervalsOnly = args.includes("--intervals-only");
+const missingRowsOnly = args.includes("--missing-rows-only");
 const awsProfile = argValue("--profile") ?? "streamhatchet-readonly";
-const workDir = argValue("--work-dir") ?? "/tmp/sh-profile-game";
+const workDirArg = argValue("--work-dir");
+/** Scratch root: --work-dir, else a new private directory for this run. */
+const workDir = workDirArg ?? mkdtempSync(join(tmpdir(), "sh-profile-game-"));
+/** Removes the default scratch root on any way out; a --work-dir is kept. */
+function removeOwnWorkDir() {
+  if (!workDirArg) rmSync(workDir, { recursive: true, force: true });
+}
 const seriesDays = Number.parseInt(argValue("--series-days") ?? "30", 10);
 
 function isoDay(date: Date): string {
@@ -186,9 +277,16 @@ const gamePrefix = (platform: ShPlatform, date: string) =>
 
 // ─── Our accounts ────────────────────────────────────────────────────────────
 
-/** user_id,creator_profile_id of every account we hold on the platform. */
-async function exportAccounts(platform: ShPlatform): Promise<string> {
-  const path = `${workDir}/accounts-${platform}.csv`;
+/**
+ * user_id,creator_profile_id of every account we hold on the platform, into
+ * this invocation's own directory: another run rewriting a shared file could
+ * leave this one reading part of the list.
+ */
+async function exportAccounts(
+  platform: ShPlatform,
+  runDir: string,
+): Promise<string> {
+  const path = `${runDir}/accounts-${platform}.csv`;
   const lines = ["user_id,creator_profile_id"];
   let cursor: string | null = null;
   for (;;) {
@@ -232,47 +330,6 @@ function duckdb(sql: string): string {
   });
 }
 
-/**
- * The channel file as one relation with the same columns on every platform.
- * Twitch is Parquet and typed; the CSVs carry their arrays as JSON text.
- */
-function channelSource(platform: ShPlatform, date: string): string {
-  const glob = `s3://${BUCKET}/${channelPrefix(platform, date)}*`;
-  if (platform === "twitch") {
-    return `SELECT CAST(user_id AS VARCHAR) AS user_id, game, CAST(game_id AS VARCHAR) AS game_id,
-        display_name, username, CAST(NULL AS VARCHAR) AS logo,
-        CAST(end_followers AS BIGINT) AS followers,
-        CAST(start_followers AS BIGINT) AS start_followers,
-        game_airtime_minutes, game_minutes_watched, game_max_viewers,
-        viewership, languages, game_genres
-      FROM read_parquet('${glob}')`;
-  }
-  const types = `types={'user_id':'VARCHAR','game':'VARCHAR','game_id':'VARCHAR','display_name':'VARCHAR','viewership':'VARCHAR','game_genres':'VARCHAR'}`;
-  const csv = `read_csv('${glob}', header=true, ${types})`;
-  const genres = `COALESCE(TRY_CAST(json(game_genres) AS VARCHAR[]), CAST([] AS VARCHAR[]))`;
-  if (platform === "yt") {
-    return `SELECT user_id, game, game_id, display_name, CAST(NULL AS VARCHAR) AS username,
-        CAST(logo AS VARCHAR) AS logo, TRY_CAST(subs AS BIGINT) AS followers,
-        CAST(NULL AS BIGINT) AS start_followers,
-        CAST(game_airtime_minutes AS BIGINT) AS game_airtime_minutes,
-        CAST(game_minutes_watched AS BIGINT) AS game_minutes_watched,
-        CAST(game_max_viewers AS BIGINT) AS game_max_viewers,
-        CAST(viewership AS BIGINT[][]) AS viewership,
-        CAST([] AS VARCHAR[]) AS languages, ${genres} AS game_genres
-      FROM ${csv}`;
-  }
-  return `SELECT user_id, game, game_id, display_name, CAST(NULL AS VARCHAR) AS username,
-      CAST(profile_pic AS VARCHAR) AS logo, CAST(NULL AS BIGINT) AS followers,
-      CAST(NULL AS BIGINT) AS start_followers,
-      CAST(game_airtime_minutes AS BIGINT) AS game_airtime_minutes,
-      CAST(game_minutes_watched AS BIGINT) AS game_minutes_watched,
-      CAST(game_max_viewers AS BIGINT) AS game_max_viewers,
-      CAST(viewership AS BIGINT[][]) AS viewership,
-      COALESCE(TRY_CAST(json(CAST(languages AS VARCHAR)) AS VARCHAR[]), CAST([] AS VARCHAR[])) AS languages,
-      ${genres} AS game_genres
-    FROM ${csv}`;
-}
-
 type DayTotals = {
   rows: number;
   channels: number;
@@ -280,6 +337,8 @@ type DayTotals = {
   heldRows: number;
   heldChannels: number;
   heldMinutesWatched: number;
+  /** Our rows whose viewership is not a list of [epoch, viewers] pairs. */
+  heldMalformedViewership: number;
   games: number;
   gameMinutesWatched: number;
 };
@@ -305,7 +364,10 @@ function buildDay(
     CREATE TEMP TABLE acc AS
       SELECT user_id, any_value(creator_profile_id) AS creator_profile_id
       FROM read_csv('${accountsPath}', header=true, all_varchar=true) GROUP BY 1;
-    CREATE TEMP TABLE raw AS ${channelSource(platform, date)};
+    CREATE TEMP TABLE raw AS ${channelSource(
+      platform,
+      `s3://${BUCKET}/${channelPrefix(platform, date)}*`,
+    )};
 
     -- every channel counts for a game's channel count and genres
     CREATE TEMP TABLE game_meta AS
@@ -313,60 +375,7 @@ function buildDay(
              list_distinct(flatten(list(game_genres))) AS genres
       FROM raw GROUP BY 1;
 
-    CREATE TEMP TABLE held AS
-      SELECT raw.*, acc.creator_profile_id
-      FROM raw JOIN acc USING (user_id);
-
-    COPY (
-      SELECT user_id, creator_profile_id, any_value(display_name) AS display_name,
-             COALESCE(game, '') AS game, any_value(game_id) AS game_id,
-             sum(game_airtime_minutes) AS airtime, sum(game_minutes_watched) AS mw,
-             max(game_max_viewers) AS peak
-      FROM held GROUP BY user_id, creator_profile_id, COALESCE(game, '')
-    ) TO '${dir}/cg.json' (FORMAT json);
-
-    -- the channel's day: its games joined minute by minute. On YouTube every
-    -- game row carries the channel's whole series (all its streams added up)
-    -- for the minutes that game was live, so two games live at once repeat
-    -- the same value: max, not sum (2026-11-29 file: max equals the file's
-    -- own user_avg_viewers x user_airtime_minutes and user_max_viewers on
-    -- 15,094 of 15,094 multi-game channels; sum doubled 1,483 of them, e.g.
-    -- chloe-sims peak 98,396 vs BI 49.2K).
-    CREATE TEMP TABLE m AS
-      SELECT user_id, p[1] AS ts, ${platform === "yt" ? "max" : "sum"}(p[2]) AS v
-      FROM (SELECT user_id, unnest(viewership) AS p FROM held)
-      WHERE p[1] >= ${dayStart} AND p[1] < ${dayStart + 86400}
-      GROUP BY 1, 2;
-    CREATE TEMP TABLE islands AS
-      SELECT user_id, list([mn, mx + 1] ORDER BY mn) AS intervals
-      FROM (
-        SELECT user_id, min(minute) AS mn, max(minute) AS mx
-        FROM (
-          SELECT user_id, CAST((ts - ${dayStart}) / 60 AS INTEGER) AS minute,
-                 CAST((ts - ${dayStart}) / 60 AS INTEGER)
-                   - row_number() OVER (PARTITION BY user_id ORDER BY ts) AS grp
-          FROM m
-        ) GROUP BY user_id, grp
-      ) GROUP BY user_id;
-    CREATE TEMP TABLE chan AS
-      SELECT user_id, count(*) AS airtime, sum(v) AS mw, max(v) AS peak,
-             arg_max(ts, v) AS peak_ts
-      FROM m GROUP BY 1;
-    CREATE TEMP TABLE meta AS
-      SELECT user_id, any_value(creator_profile_id) AS creator_profile_id,
-             any_value(display_name) AS display_name, any_value(username) AS username,
-             any_value(logo) AS logo, max(followers) AS followers,
-             -- Same on every game row of the channel's day (0 of 114,473
-             -- multi-game channels differ, 2026-11-30), like end_followers.
-             max(start_followers) AS start_followers,
-             arg_max(game, game_minutes_watched) AS primary_game,
-             list_distinct(list(game) FILTER (WHERE game IS NOT NULL AND game <> '')) AS games,
-             list_distinct(flatten(list(languages))) AS languages
-      FROM held GROUP BY 1;
-    COPY (
-      SELECT meta.*, chan.airtime, chan.mw, chan.peak, chan.peak_ts, islands.intervals
-      FROM meta JOIN chan USING (user_id) JOIN islands USING (user_id)
-    ) TO '${dir}/cd.json' (FORMAT json);
+    ${channelDaySql(platform, dayStart, dir)}
 
     -- the game file
     CREATE TEMP TABLE gf AS
@@ -410,6 +419,7 @@ function buildDay(
       'heldRows', (SELECT count(*) FROM held),
       'heldChannels', (SELECT count(DISTINCT user_id) FROM held),
       'heldMinutesWatched', (SELECT COALESCE(sum(game_minutes_watched), 0) FROM held),
+      'heldMalformedViewership', (SELECT count(*) FROM held WHERE NOT samples_ok),
       'games', (SELECT count(*) FROM gd),
       'gameMinutesWatched', (SELECT COALESCE(sum(mw), 0) FROM gd)
     );`;
@@ -419,157 +429,108 @@ function buildDay(
 
 // ─── Writing ─────────────────────────────────────────────────────────────────
 
-async function* readLines(path: string): AsyncGenerator<string> {
-  if (!existsSync(path)) return;
-  let rest = "";
-  for await (const chunk of createReadStream(path, { encoding: "utf8" })) {
-    const parts = (rest + (chunk as string)).split("\n");
-    rest = parts.pop() ?? "";
-    for (const part of parts) if (part.trim()) yield part;
-  }
-  if (rest.trim()) yield rest;
+/** A short database step, tried again after a hiccup; every retry is logged. */
+function withRetry<T>(label: string, fn: () => Promise<T>): Promise<T> {
+  return withDbRetry(() => fn(), { label, log });
 }
 
-async function withRetry<T>(fn: () => Promise<T>): Promise<T> {
-  let lastErr: unknown;
-  for (let attempt = 1; attempt <= DB_MAX_RETRIES; attempt++) {
-    try {
-      return await fn();
-    } catch (err) {
-      lastErr = err;
-      const message = err instanceof Error ? err.message : String(err);
-      const retryable =
-        /timed out|timeout|connection|ECONNRESET|Closed|terminat|P1001|P1017|P2024/i.test(
-          message,
-        );
-      if (!retryable || attempt === DB_MAX_RETRIES) throw err;
-      await new Promise((r) => setTimeout(r, 1000 * 2 ** (attempt - 1)));
-    }
-  }
-  throw lastErr;
-}
-
-/** Streams path, maps each line to a row, inserts in batches. */
-async function insertFile<Row, Data>(
+/**
+ * Streams a scratch file into a table in batches. Inside the day's
+ * transaction: a failed batch fails the day, as a statement cannot be
+ * retried in an aborted transaction. A missing file fails it too.
+ */
+function insertFile<Row, Data>(
   path: string,
   map: (row: Row) => Data,
   insert: (data: Data[]) => Promise<{ count: number }>,
 ): Promise<number> {
-  let batch: Data[] = [];
-  let written = 0;
-  const flush = async () => {
-    if (batch.length === 0) return;
-    const data = batch;
-    batch = [];
-    written += (await withRetry(() => insert(data))).count;
-  };
-  for await (const line of readLines(path)) {
-    batch.push(map(JSON.parse(line) as Row));
-    if (batch.length >= INSERT_BATCH) await flush();
-  }
-  await flush();
-  return written;
+  return insertJsonLines(path, map, insert, INSERT_BATCH);
 }
 
-const text = (value: string | null | undefined, max: number): string | null => {
-  if (value == null) return null;
-  // Postgres rejects NUL; lone surrogates break the JSON protocol.
-  const clean = value
-    .replace(/\u0000/g, "")
-    .toWellFormed()
-    .trim();
-  return clean ? clean.slice(0, max) : null;
-};
-const epoch = (seconds: number | null): Date | null =>
-  seconds == null ? null : new Date(Number(seconds) * 1000);
+// Shared with --intervals-only, which matches rows by the stored game name.
+const text = storedText;
 
-async function writeDay(
+/** Dry run: how the day's rows would get their minute ranges. */
+async function countMinuteIntervals(
+  dir: string,
+): Promise<MinuteIntervalCounts> {
+  const counts = newMinuteIntervalCounts();
+  for await (const line of readLines(`${dir}/cg.json`)) {
+    channelGameMinuteIntervals(JSON.parse(line) as ChannelGameLine, counts);
+  }
+  return counts;
+}
+
+/**
+ * The day as one transaction fenced by the run lease, within DAY_TX (60 min):
+ * until it commits, readers see the day as it was, and a failure leaves it
+ * so. Tried again only after a quick failure (runDayTransaction).
+ */
+function writeDay(
+  held: Lease,
   platform: ShPlatform,
   date: string,
   dir: string,
   withSeries: boolean,
 ) {
+  return runDayTransaction(
+    held,
+    "Day write",
+    (tx) => writeDayIn(tx, platform, date, dir, withSeries),
+    { log },
+  );
+}
+
+/** Milliseconds since the last lap (or since it was made). */
+function lapClock(): () => number {
+  let mark = Date.now();
+  return () => {
+    const now = Date.now();
+    const ms = now - mark;
+    mark = now;
+    return ms;
+  };
+}
+
+async function writeDayIn(
+  tx: Prisma.TransactionClient,
+  platform: ShPlatform,
+  date: string,
+  dir: string,
+  withSeries: boolean,
+) {
+  const lap = lapClock();
   const day = new Date(`${date}T00:00:00Z`);
   const where = { platform, date: day };
-  // The day is replaced whole. Its source object says "running" until the
-  // last row is in, so a reader can tell a half-written day from a done one.
-  await withRetry(() => prisma.shChannelGameDaily.deleteMany({ where }));
-  await withRetry(() => prisma.shChannelDaily.deleteMany({ where }));
-  await withRetry(() => prisma.shGameDaily.deleteMany({ where }));
-  await withRetry(() => prisma.shGameMinuteSeries.deleteMany({ where }));
+  // One writer per (platform, day), behind the run lease (see main): should
+  // two writes ever meet, they wait for each other instead of mixing rows
+  // (the later one's would be dropped as duplicates). Released at commit or
+  // rollback.
+  await tx.$executeRaw(dayLockSql(platform, date));
+  const lockMs = lap();
+  // The day is replaced whole.
+  await tx.shChannelGameDaily.deleteMany({ where });
+  await tx.shChannelDaily.deleteMany({ where });
+  await tx.shGameDaily.deleteMany({ where });
+  // The per-minute series is built only for recent days (--series-days):
+  // an older day imported again keeps the series it has.
+  if (withSeries) await tx.shGameMinuteSeries.deleteMany({ where });
+  const deletesMs = lap();
 
+  const minuteIntervals = newMinuteIntervalCounts();
   const channelGames = await insertFile(
     `${dir}/cg.json`,
-    (r: {
-      user_id: string;
-      creator_profile_id: string;
-      display_name: string | null;
-      game: string;
-      game_id: string | null;
-      airtime: number;
-      mw: number;
-      peak: number | null;
-    }): Prisma.ShChannelGameDailyCreateManyInput => ({
-      platform,
-      date: day,
-      creatorProfileId: r.creator_profile_id,
-      platformUserId: r.user_id,
-      displayName: text(r.display_name, 200),
-      gameName: text(r.game, 300) ?? "",
-      shGameId: r.game_id,
-      airtimeMinutes: Number(r.airtime),
-      minutesWatched: BigInt(r.mw),
-      averageViewers: r.airtime > 0 ? Number(r.mw) / Number(r.airtime) : null,
-      peakViewers: r.peak == null ? null : Number(r.peak),
-    }),
-    (data) =>
-      prisma.shChannelGameDaily.createMany({ data, skipDuplicates: true }),
+    (r: ChannelGameLine) => channelGameRow(platform, day, r, minuteIntervals),
+    (data) => tx.shChannelGameDaily.createMany({ data, skipDuplicates: true }),
   );
+  const cgMs = lap();
 
   const channels = await insertFile(
     `${dir}/cd.json`,
-    (r: {
-      user_id: string;
-      creator_profile_id: string;
-      display_name: string | null;
-      username: string | null;
-      logo: string | null;
-      followers: number | null;
-      start_followers: number | null;
-      primary_game: string | null;
-      games: string[] | null;
-      languages: string[] | null;
-      airtime: number;
-      mw: number;
-      peak: number | null;
-      peak_ts: number | null;
-      intervals: number[][];
-    }): Prisma.ShChannelDailyCreateManyInput => ({
-      platform,
-      date: day,
-      creatorProfileId: r.creator_profile_id,
-      platformUserId: r.user_id,
-      username: text(r.username, 200),
-      displayName: text(r.display_name, 200),
-      logoUrl: text(r.logo, 1000),
-      airtimeMinutes: Number(r.airtime),
-      minutesWatched: BigInt(r.mw),
-      averageViewers: r.airtime > 0 ? Number(r.mw) / Number(r.airtime) : null,
-      peakViewers: r.peak == null ? null : Number(r.peak),
-      peakViewersAt: epoch(r.peak_ts),
-      followers: r.followers == null ? null : BigInt(r.followers),
-      // BI's New Followers for the day is followers - startFollowers (Twitch).
-      startFollowers:
-        r.start_followers == null ? null : BigInt(r.start_followers),
-      primaryGameName: text(r.primary_game, 300),
-      gameNames: (r.games ?? [])
-        .map((g) => text(g, 300))
-        .filter((g): g is string => g !== null),
-      languages: (r.languages ?? []).filter(Boolean),
-      intervals: r.intervals,
-    }),
-    (data) => prisma.shChannelDaily.createMany({ data, skipDuplicates: true }),
+    (r: ChannelDayLine) => channelDayRow(platform, day, r),
+    (data) => tx.shChannelDaily.createMany({ data, skipDuplicates: true }),
   );
+  const cdMs = lap();
 
   const games = await insertFile(
     `${dir}/gd.json`,
@@ -598,8 +559,9 @@ async function writeDay(
       channelCount: r.channel_count == null ? null : Number(r.channel_count),
       genres: (r.genres ?? []).filter(Boolean),
     }),
-    (data) => prisma.shGameDaily.createMany({ data, skipDuplicates: true }),
+    (data) => tx.shGameDaily.createMany({ data, skipDuplicates: true }),
   );
+  const gdMs = lap();
 
   const series = withSeries
     ? await insertFile(
@@ -629,20 +591,36 @@ async function writeDay(
           };
         },
         (data) =>
-          prisma.shGameMinuteSeries.createMany({ data, skipDuplicates: true }),
+          tx.shGameMinuteSeries.createMany({ data, skipDuplicates: true }),
       )
     : 0;
+  const gsMs = lap();
 
-  return { channelGames, channels, games, series };
+  return {
+    written: { channelGames, channels, games, series, minuteIntervals },
+    ms: {
+      lock: lockMs,
+      deletes: deletesMs,
+      cg: cgMs,
+      cd: cdMs,
+      gd: gdMs,
+      gs: gsMs,
+    },
+  };
 }
 
 // ─── One (platform, day) ─────────────────────────────────────────────────────
 
-async function importDay(
-  platform: ShPlatform,
-  date: string,
-  accountsPath: string,
-): Promise<"imported" | "skipped" | "missing" | "dry-run"> {
+type DayFiles = {
+  channelFiles: S3Object[];
+  gameFiles: S3Object[];
+  /** One fingerprint for the day: any replaced file changes it. */
+  etag: string;
+  size: number;
+};
+
+/** The day's files and fingerprint, or null (logged) when not all there. */
+function listDayFiles(platform: ShPlatform, date: string): DayFiles | null {
   const channelFiles = listObjects(channelPrefix(platform, date));
   const gameFiles = listObjects(gamePrefix(platform, date));
   if (channelFiles.length === 0 || gameFiles.length === 0) {
@@ -652,9 +630,8 @@ async function importDay(
       channelFiles: channelFiles.length,
       gameFiles: gameFiles.length,
     });
-    return "missing";
+    return null;
   }
-  // One fingerprint for the day: any replaced file changes it.
   const etag = createHash("sha1")
     .update(
       [...channelFiles, ...gameFiles]
@@ -664,6 +641,17 @@ async function importDay(
     )
     .digest("hex");
   const size = [...channelFiles, ...gameFiles].reduce((n, o) => n + o.size, 0);
+  return { channelFiles, gameFiles, etag, size };
+}
+
+async function importDay(
+  platform: ShPlatform,
+  date: string,
+  accountsPath: string,
+): Promise<"imported" | "skipped" | "missing" | "dry-run"> {
+  const files = listDayFiles(platform, date);
+  if (!files) return "missing";
+  const { channelFiles, gameFiles, etag, size } = files;
   const key = channelPrefix(platform, date);
   const existing = await prisma.streamHatchetSourceObject.findUnique({
     where: { bucket_key: { bucket: BUCKET, key } },
@@ -674,99 +662,375 @@ async function importDay(
     return "skipped";
   }
 
-  const dir = `${workDir}/${platform}-${date}`;
-  rmSync(dir, { recursive: true, force: true });
-  mkdirSync(dir, { recursive: true });
-  const ageDays = (Date.now() - Date.parse(`${date}T00:00:00Z`)) / 86_400_000;
-  const withSeries = ageDays <= seriesDays;
-  const started = Date.now();
-  const totals = buildDay(platform, date, accountsPath, dir, withSeries);
-  log("Day read", {
-    platform,
-    date,
-    files: channelFiles.length + gameFiles.length,
-    megabytes: Math.round(size / 1e6),
-    seconds: Math.round((Date.now() - started) / 1000),
-    replacing: existing?.status === "completed",
-    ...totals,
-    hoursWatched: Math.round(totals.minutesWatched / 60),
-    heldShare:
-      totals.minutesWatched > 0
-        ? Number((totals.heldMinutesWatched / totals.minutesWatched).toFixed(4))
-        : null,
-  });
-  if (!write) {
-    rmSync(dir, { recursive: true, force: true });
-    return "dry-run";
-  }
-
-  const day = new Date(`${date}T00:00:00Z`);
-  const sourceObject = await withRetry(() =>
-    prisma.streamHatchetSourceObject.upsert({
-      where: { bucket_key: { bucket: BUCKET, key } },
-      update: {
-        etag,
-        size: BigInt(size),
-        status: "running",
-        lastImportedAt: null,
-        errorSummary: null,
-      },
-      create: {
-        bucket: BUCKET,
-        key,
-        etag,
-        size: BigInt(size),
-        dataset: DATASET,
-        platform,
-        partitionDate: day,
-        status: "running",
-      },
-      select: { id: true },
-    }),
-  );
+  // Its own scratch directory: a file another run left can never be read.
+  const dir = mkdtempSync(`${workDir}/${platform}-${date}-`);
+  // The scratch files go on every way out: written, dry run or failed.
   try {
-    const written = await writeDay(platform, date, dir, withSeries);
-    await withRetry(() =>
-      prisma.streamHatchetSourceObject.update({
-        where: { id: sourceObject.id },
-        data: {
-          status: "completed",
-          rowCount: totals.rows,
-          importedRows: written.channelGames,
-          skippedRows: totals.rows - totals.heldRows,
-          lastImportedAt: new Date(),
-          metadata: { ...totals, written, files: channelFiles.length },
-        },
-      }),
+    const ageDays = (Date.now() - Date.parse(`${date}T00:00:00Z`)) / 86_400_000;
+    const withSeries = ageDays <= seriesDays;
+    const started = Date.now();
+    const totals = buildDay(platform, date, accountsPath, dir, withSeries);
+    log("Day read", {
+      platform,
+      date,
+      files: channelFiles.length + gameFiles.length,
+      megabytes: Math.round(size / 1e6),
+      seconds: Math.round((Date.now() - started) / 1000),
+      replacing: existing?.status === "completed",
+      ...totals,
+      hoursWatched: Math.round(totals.minutesWatched / 60),
+      heldShare:
+        totals.minutesWatched > 0
+          ? Number(
+              (totals.heldMinutesWatched / totals.minutesWatched).toFixed(4),
+            )
+          : null,
+    });
+    if (!write) {
+      log("Channel-game minute ranges (dry run)", {
+        platform,
+        date,
+        ...(await countMinuteIntervals(dir)),
+      });
+      return "dry-run";
+    }
+
+    // Still the only importer running (the run lease, see main). Every
+    // write below is a transaction fenced by it (held.transaction): a run
+    // whose lease expired or was taken over writes nothing more.
+    const held = lease;
+    if (!held) throw new Error("Writing without the run lease");
+    await held.renew();
+    const day = new Date(`${date}T00:00:00Z`);
+    const sourceObject = await withRetry("Source marker running", () =>
+      held.transaction((tx) =>
+        tx.streamHatchetSourceObject.upsert({
+          where: { bucket_key: { bucket: BUCKET, key } },
+          update: {
+            etag,
+            size: BigInt(size),
+            status: "running",
+            lastImportedAt: null,
+            errorSummary: null,
+          },
+          create: {
+            bucket: BUCKET,
+            key,
+            etag,
+            size: BigInt(size),
+            dataset: DATASET,
+            platform,
+            partitionDate: day,
+            status: "running",
+          },
+          select: { id: true },
+        }),
+      ),
     );
-    log("Day written", { platform, date, ...written });
-  } catch (err) {
-    await prisma.streamHatchetSourceObject
-      .update({
-        where: { id: sourceObject.id },
-        data: {
-          status: "failed",
-          errorSummary: (err instanceof Error
-            ? err.message
-            : String(err)
-          ).slice(0, 1000),
-        },
-      })
-      .catch(() => undefined);
-    throw err;
+    try {
+      const {
+        result: { written, ms },
+        attempts,
+        commitMs,
+        totalMs,
+      } = await writeDay(held, platform, date, dir, withSeries);
+      await withRetry("Source marker completed", () =>
+        held.transaction((tx) =>
+          tx.streamHatchetSourceObject.update({
+            where: { id: sourceObject.id },
+            data: {
+              status: "completed",
+              rowCount: totals.rows,
+              importedRows: written.channelGames,
+              skippedRows: totals.rows - totals.heldRows,
+              lastImportedAt: new Date(),
+              metadata: { ...totals, written, files: channelFiles.length },
+            },
+          }),
+        ),
+      );
+      log("Day written", {
+        platform,
+        date,
+        ...written,
+        attempts,
+        ms: { ...ms, commit: commitMs, total: totalMs },
+      });
+    } catch (err) {
+      await recordDayFailure(held, sourceObject.id, err);
+      throw err;
+    }
+    return "imported";
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
-  return "imported";
 }
 
+/**
+ * For --intervals-only and --missing-rows-only: the day's files, when its
+ * import completed from these very files (same fingerprint); otherwise why
+ * not, logged: "missing" (files not there) or "needs-full-import".
+ */
+async function importedUnchangedDay(
+  platform: ShPlatform,
+  date: string,
+): Promise<DayFiles | "missing" | "needs-full-import"> {
+  const files = listDayFiles(platform, date);
+  if (!files) return "missing";
+  const existing = await prisma.streamHatchetSourceObject.findUnique({
+    where: {
+      bucket_key: { bucket: BUCKET, key: channelPrefix(platform, date) },
+    },
+    select: { status: true, etag: true },
+  });
+  const refusal = intervalsOnlyRefusal(existing, files.etag);
+  if (refusal) {
+    log(
+      "Files changed or not imported; needs a full --force re-import, skipping",
+      { platform, date, reason: refusal },
+    );
+    return "needs-full-import";
+  }
+  return files;
+}
+
+/** After the read: whether it read the files the import used (logged if not). */
+function filesUnchanged(
+  platform: ShPlatform,
+  date: string,
+  files: DayFiles,
+): boolean {
+  if (listDayFiles(platform, date)?.etag === files.etag) return true;
+  log("Files changed while reading; needs a full --force re-import, skipping", {
+    platform,
+    date,
+  });
+  return false;
+}
+
+/**
+ * --intervals-only: fills ShChannelGameDaily.minuteIntervals on a day
+ * already imported from the files there now, without replacing the day
+ * (minute-interval-backfill.ts). Sets that column only, on stored rows whose
+ * airtime is the file's; a day whose files changed, or that is not
+ * completed, needs a full --force re-import and is left alone.
+ */
+async function fillMinuteIntervals(
+  platform: ShPlatform,
+  date: string,
+  accountsPath: string,
+): Promise<
+  "intervals-written" | "intervals-dry-run" | "needs-full-import" | "missing"
+> {
+  const files = await importedUnchangedDay(platform, date);
+  if (typeof files === "string") return files;
+
+  const dir = mkdtempSync(`${workDir}/${platform}-${date}-`);
+  try {
+    const started = Date.now();
+    // The import's own read: same validation, same accounts join.
+    const totals = buildDay(platform, date, accountsPath, dir, false);
+    const checks = newMinuteIntervalCounts();
+    // Every row, valid or not: a key two rows share is left alone, and a
+    // key with no stored row is counted, whatever its ranges.
+    const fileRows: FileRow[] = [];
+    let channelGames = 0;
+    for await (const line of readLines(`${dir}/cg.json`)) {
+      const r = JSON.parse(line) as ChannelGameLine;
+      channelGames++;
+      fileRows.push({
+        userId: r.user_id,
+        game: r.game,
+        airtime: Number(r.airtime),
+        intervals: channelGameMinuteIntervals(r, checks),
+      });
+    }
+    if (!filesUnchanged(platform, date, files)) return "needs-full-import";
+    const { rows, keys, duplicateKeys } = planIntervalRows(fileRows);
+    // Read only, before any write: the file's keys with no stored row.
+    const keysWithoutRow = await countKeysWithoutRow(
+      prisma,
+      platform,
+      date,
+      keys,
+    );
+    const readMs = Date.now() - started;
+    const report = (counts: IntervalCounts) => ({
+      platform,
+      date,
+      channelGames,
+      heldRows: totals.heldRows,
+      matched: counts.matched,
+      updated: counts.updated,
+      unchanged: counts.unchanged,
+      skippedAirtimeMismatch: counts.airtimeMismatch,
+      invalid: checks.empty + checks.malformed + checks["airtime-mismatch"],
+      invalidByReason: {
+        empty: checks.empty,
+        malformed: checks.malformed,
+        "airtime-mismatch": checks["airtime-mismatch"],
+      },
+      duplicateKeys,
+      // The file's keys (every row: valid, invalid or duplicate) with no
+      // stored row: channels linked after the day was imported.
+      s3RowsWithoutDbRow: keysWithoutRow,
+    });
+
+    if (!write) {
+      const counts = await countIntervalUpdates(prisma, platform, date, rows);
+      log("Minute ranges (intervals-only dry run, nothing written)", {
+        ...report(counts),
+        ms: { read: readMs, total: Date.now() - started },
+      });
+      return "intervals-dry-run";
+    }
+
+    // Behind the run lease, like any write (see main).
+    const held = lease;
+    if (!held) throw new Error("Writing without the run lease");
+    await held.renew();
+    const outcome = await runDayTransaction(
+      held,
+      "Minute ranges write",
+      (tx) => applyIntervalUpdates(tx, platform, date, rows),
+      { log },
+    );
+    log("Minute ranges written", {
+      ...report(outcome.result),
+      attempts: outcome.attempts,
+      ms: {
+        read: readMs,
+        update: outcome.totalMs - outcome.commitMs,
+        commit: outcome.commitMs,
+        total: Date.now() - started,
+      },
+    });
+    return "intervals-written";
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+/**
+ * --missing-rows-only: adds the ShChannelGameDaily and ShChannelDaily rows a
+ * day already imported lacks (channels linked after the import), built as
+ * the full import builds them (missing-rows-backfill.ts). Inserts only;
+ * the day's other rows, ShGameDaily, the series and the source marker stay
+ * as they are. A day whose files changed, or that is not completed, needs a
+ * full --force re-import and is left alone.
+ */
+async function addMissingRows(
+  platform: ShPlatform,
+  date: string,
+  accountsPath: string,
+): Promise<
+  | "missing-rows-written"
+  | "missing-rows-dry-run"
+  | "needs-full-import"
+  | "missing"
+> {
+  const files = await importedUnchangedDay(platform, date);
+  if (typeof files === "string") return files;
+
+  const dir = mkdtempSync(`${workDir}/${platform}-${date}-`);
+  try {
+    const started = Date.now();
+    // The import's own read: same validation, same accounts join.
+    const totals = buildDay(platform, date, accountsPath, dir, false);
+    const plan = await planMissingRows(dir);
+    if (!filesUnchanged(platform, date, files)) return "needs-full-import";
+    const readMs = Date.now() - started;
+    const about = {
+      platform,
+      date,
+      heldRows: totals.heldRows,
+      heldChannels: totals.heldChannels,
+      channelGames: plan.channelGames,
+      channelDays: plan.channelDays,
+      duplicateKeys: plan.duplicateKeys,
+      duplicateChannels: plan.duplicateChannels,
+    };
+
+    if (!write) {
+      const absent = await findAbsentKeys(prisma, platform, date, plan);
+      log("Missing rows (dry run, nothing written)", {
+        ...about,
+        missingChannelGames: absent.channelGames.size,
+        missingChannels: absent.channels.size,
+        ms: { read: readMs, total: Date.now() - started },
+      });
+      return "missing-rows-dry-run";
+    }
+
+    // Behind the run lease, like any write (see main).
+    const held = lease;
+    if (!held) throw new Error("Writing without the run lease");
+    await held.renew();
+    const outcome = await runDayTransaction(
+      held,
+      "Missing rows write",
+      (tx) => applyMissingRows(tx, platform, date, dir, plan),
+      { log },
+    );
+    const { ms, ...result } = outcome.result;
+    log("Missing rows written", {
+      ...about,
+      ...result,
+      attempts: outcome.attempts,
+      ms: {
+        read: readMs,
+        ...ms,
+        commit: outcome.commitMs,
+        total: Date.now() - started,
+      },
+    });
+    return "missing-rows-written";
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+/** One writing run at a time, wherever it was started (run-lease.ts). */
+let lease: Lease | null = null;
+
 async function main() {
+  if (intervalsOnly && force) {
+    throw new Error(
+      "--intervals-only and --force go apart: --intervals-only fills days already imported from unchanged files; a changed day needs a full --force re-import",
+    );
+  }
+  const modes = conflictingModes({ force, intervalsOnly, missingRowsOnly });
+  if (modes) throw new Error(modes);
   const dates = resolveDates();
   const platforms = resolvePlatforms();
+  if (write) {
+    const got = await acquireLease(
+      prisma,
+      {
+        jobType: "streamhatchet-profile-game",
+        domain: "platform",
+        scope: "profile-game",
+        platform: platforms.join(","),
+      },
+      log,
+    );
+    if ("heldBy" in got) {
+      log(
+        "Another run of the importer is writing (the daily job or a manual run): nothing done. Run again once it has finished, or after its lease expires.",
+        { ...got.heldBy },
+      );
+      removeOwnWorkDir();
+      await prisma.$disconnect();
+      process.exit(1);
+    }
+    lease = got;
+  }
   mkdirSync(workDir, { recursive: true });
   log("Starting", {
     write,
     force,
+    intervalsOnly,
+    missingRowsOnly,
     platforms,
     from: dates[0],
     to: dates[dates.length - 1],
@@ -774,33 +1038,49 @@ async function main() {
   });
   const counts: Record<string, number> = {};
   let failures = 0;
-  for (const platform of platforms) {
-    const accountsPath = await exportAccounts(platform);
-    // Newest first: the site needs recent days before old ones.
-    for (const date of [...dates].reverse()) {
-      try {
-        const result = await importDay(platform, date, accountsPath);
-        counts[result] = (counts[result] ?? 0) + 1;
-      } catch (err) {
-        failures++;
-        log("Day failed", {
-          platform,
-          date,
-          error: (err instanceof Error ? err.message : String(err)).slice(
-            0,
-            2000,
-          ),
-        });
+  // This invocation's own directory for the account lists.
+  const runDir = mkdtempSync(`${workDir}/run-`);
+  try {
+    for (const platform of platforms) {
+      const accountsPath = await exportAccounts(platform, runDir);
+      // Newest first: the site needs recent days before old ones.
+      for (const date of [...dates].reverse()) {
+        try {
+          const result = intervalsOnly
+            ? await fillMinuteIntervals(platform, date, accountsPath)
+            : missingRowsOnly
+              ? await addMissingRows(platform, date, accountsPath)
+              : await importDay(platform, date, accountsPath);
+          counts[result] = (counts[result] ?? 0) + 1;
+        } catch (err) {
+          if (err instanceof LeaseLost) throw err;
+          failures++;
+          log("Day failed", {
+            platform,
+            date,
+            error: describeError(err, 2000).message,
+          });
+        }
       }
     }
+  } finally {
+    rmSync(runDir, { recursive: true, force: true });
+    removeOwnWorkDir();
   }
+  await lease?.release(
+    failures > 0 ? "failed" : "completed",
+    failures > 0 ? `${failures} day(s) failed` : undefined,
+  );
   log("Done", { ...counts, failures });
   await prisma.$disconnect();
   if (failures > 0) process.exit(1);
 }
 
 main().catch(async (err) => {
-  log("Fatal", { error: err instanceof Error ? err.message : String(err) });
+  const error = describeError(err, 2000).message;
+  log("Fatal", { error });
+  removeOwnWorkDir();
+  await lease?.release("failed", error).catch(() => undefined);
   await prisma.$disconnect();
   process.exit(1);
 });

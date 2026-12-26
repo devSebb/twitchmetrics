@@ -1,6 +1,10 @@
 import { prisma } from "@twitchmetrics/database";
 import { inngest } from "../../client";
 import { createLogger } from "@/lib/logger";
+import {
+  leaseExpiresAt,
+  type LeaseRow,
+} from "@/server/services/streamhatchet/run-lease";
 
 const log = createLogger("finalize-stale-ingestion-runs");
 
@@ -9,6 +13,23 @@ const log = createLogger("finalize-stale-ingestion-runs");
 // (catalog builds/backfills) can legitimately exceed this — being marked
 // failed is cosmetic for those; the errorSummary says so.
 const STALE_AFTER_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * The runs to mark failed: running for over STALE_AFTER_MS, except a run
+ * whose lease (run-lease.ts, metadata.leaseExpiresAt) is still live: it
+ * renews it, so it is alive however long ago it started. A row without a
+ * lease counts as one that ended soon after its start.
+ */
+export function runsToFinalize(rows: LeaseRow[], now: Date): string[] {
+  const cutoff = now.getTime() - STALE_AFTER_MS;
+  return rows
+    .filter(
+      (row) =>
+        row.startedAt.getTime() < cutoff &&
+        leaseExpiresAt(row, now).getTime() <= now.getTime(),
+    )
+    .map((row) => row.id);
+}
 
 /**
  * Self-healing for IngestionRun bookkeeping: any run that crashed or was
@@ -27,9 +48,20 @@ export const finalizeStaleIngestionRuns = inngest.createFunction(
   { event: "maintenance/finalize-stale-runs" },
   async ({ step }) => {
     const finalized = await step.run("finalize-stale-runs", async () => {
-      const cutoff = new Date(Date.now() - STALE_AFTER_MS);
+      const now = new Date();
+      const candidates = await prisma.ingestionRun.findMany({
+        where: {
+          status: "running",
+          startedAt: { lt: new Date(now.getTime() - STALE_AFTER_MS) },
+        },
+        select: { id: true, startedAt: true, metadata: true },
+      });
+      // A lease that lapsed after this read was free to take over anyway.
       const result = await prisma.ingestionRun.updateMany({
-        where: { status: "running", startedAt: { lt: cutoff } },
+        where: {
+          id: { in: runsToFinalize(candidates, now) },
+          status: "running",
+        },
         data: {
           status: "failed",
           finishedAt: new Date(),

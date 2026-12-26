@@ -61,12 +61,20 @@ jobs:
       - name: Generate Prisma client
         run: pnpm --filter @twitchmetrics/database db:generate
       - name: Install DuckDB CLI
+        env:
+          # sha256 of v1.5.6 duckdb_cli-linux-amd64.zip (GitHub release digest,
+          # same as install.duckdb.org/v1.5.6, checked 2026-12-19).
+          DUCKDB_ZIP_SHA256: 6e89deac1ebbc36eed0291caf8b567b030c7b86ac35998f71854e22b3c5d5e2f
         run: |
           # Pinned and retried, as in sh-daily-sessions.yml.
           curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors \
-            https://github.com/duckdb/duckdb/releases/download/v1.5.6/duckdb_cli-linux-amd64.zip -o /tmp/duckdb.zip
-          sudo unzip -o /tmp/duckdb.zip -d /usr/local/bin
-          duckdb --version
+            https://github.com/duckdb/duckdb/releases/download/v1.5.6/duckdb_cli-linux-amd64.zip -o "$RUNNER_TEMP/duckdb.zip"
+          echo "$DUCKDB_ZIP_SHA256  $RUNNER_TEMP/duckdb.zip" | sha256sum -c -
+          mkdir -p "$HOME/.local/bin"
+          unzip -o "$RUNNER_TEMP/duckdb.zip" duckdb -d "$HOME/.local/bin"
+          chmod +x "$HOME/.local/bin/duckdb"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          "$HOME/.local/bin/duckdb" --version
       # Empty --profile: the runner authenticates with the AWS_* env vars.
       - name: Import the latest day
         run: |

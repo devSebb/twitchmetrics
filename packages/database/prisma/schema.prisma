@@ -1257,6 +1257,12 @@ model ShChannelGameDaily {
   averageViewers Float?
   peakViewers    Int?
 
+  /// The minutes the channel had the game, as [startMinute, endMinute) pairs
+  /// from 00:00 UTC (the file's viewership samples, one per live minute;
+  /// they add up to airtimeMinutes). Null when the samples are missing or
+  /// not exact, and on days imported before 2026-12-19.
+  minuteIntervals Json?
+
   updatedAt DateTime @default(now()) @updatedAt
 
   @@unique([platform, date, platformUserId, gameName])

@@ -194,6 +194,7 @@ describe("popular game ranking", () => {
     const snapshotFindMany = vi.fn().mockResolvedValue([
       {
         platform: "twitch",
+        snapshotAt: new Date("2026-07-10T12:00:00.000Z"),
         extendedMetrics: {
           IS_LIVE: true,
           CURRENT_GAME: "Unlinked Game",
@@ -450,6 +451,124 @@ describe("removeGameAirtimeOverlap", () => {
     );
     expect(rows.map((r) => r.airtimeMinutes)).toEqual([120, 1440]);
   });
+
+  /**
+   * AlphaKep's Rocket League on Twitch and YouTube at once (QA round 3,
+   * .team/logs/T-3-run2.txt): the file's minutes per channel and the exact
+   * union of Stream Hatchet's stretches. The intervals below are shaped to
+   * give those figures. No live time is passed: the estimate would then add
+   * the channels up.
+   */
+  const timedRow = (
+    channelKey: string,
+    airtimeMinutes: number,
+    minuteIntervals: [number, number][] | null,
+    dayKey: string,
+  ) => ({
+    ...row(channelKey, "Rocket League", airtimeMinutes, dayKey),
+    minuteIntervals,
+  });
+
+  it("AlphaKep 2026-11-19 Rocket League: Twitch 445 + YouTube 342 file minutes are 523 together, the exact union", () => {
+    const rows = [
+      timedRow("twitch:115994925", 445, [[600, 1045]], "2026-11-19"),
+      timedRow(
+        "youtube:UCG4lp2gYoPTnsOFySJyEsmg",
+        342,
+        [
+          [781, 1045],
+          [1100, 1178],
+        ],
+        "2026-11-19",
+      ),
+    ];
+    removeGameAirtimeOverlap(rows, new Map());
+    expect(rows[0]!.airtimeMinutes + rows[1]!.airtimeMinutes).toBeCloseTo(523);
+    expect(rows.every((r) => r.minutesWatched === 1000n)).toBe(true);
+  });
+
+  it("AlphaKep 2026-11-22 Rocket League: Twitch 329 + YouTube 338 file minutes are 442 together, the exact union", () => {
+    const rows = [
+      timedRow("twitch:115994925", 329, [[700, 1029]], "2026-11-22"),
+      timedRow(
+        "youtube:UCG4lp2gYoPTnsOFySJyEsmg",
+        338,
+        [
+          [804, 1029],
+          [1100, 1213],
+        ],
+        "2026-11-22",
+      ),
+    ];
+    removeGameAirtimeOverlap(rows, new Map());
+    expect(rows[0]!.airtimeMinutes + rows[1]!.airtimeMinutes).toBeCloseTo(442);
+  });
+
+  it("a day where one channel has no minutes keeps the estimate, unchanged", () => {
+    const live = new Map<string, [number, number][]>([
+      ["2026-11-19 twitch:115994925", [[600, 1045]]],
+      ["2026-11-19 youtube:UCG4lp2gYoPTnsOFySJyEsmg", [[781, 1178]]],
+    ]);
+    const mixed = [
+      timedRow("twitch:115994925", 445, [[600, 1045]], "2026-11-19"),
+      timedRow("youtube:UCG4lp2gYoPTnsOFySJyEsmg", 342, null, "2026-11-19"),
+    ];
+    const untimed = [
+      row("twitch:115994925", "Rocket League", 445, "2026-11-19"),
+      row(
+        "youtube:UCG4lp2gYoPTnsOFySJyEsmg",
+        "Rocket League",
+        342,
+        "2026-11-19",
+      ),
+    ];
+    removeGameAirtimeOverlap(mixed, live);
+    removeGameAirtimeOverlap(untimed, live);
+    expect(mixed.map((r) => r.airtimeMinutes)).toEqual(
+      untimed.map((r) => r.airtimeMinutes),
+    );
+    expect(mixed[0]!.airtimeMinutes + mixed[1]!.airtimeMinutes).not.toBeCloseTo(
+      523,
+    );
+  });
+
+  it("a row of the game's day without a channel (session, snapshot) keeps the estimate and is not scaled", () => {
+    const live = new Map<string, [number, number][]>([
+      ["2026-11-19 twitch:115994925", [[600, 1045]]],
+      ["2026-11-19 youtube:UCG4lp2gYoPTnsOFySJyEsmg", [[600, 1045]]],
+    ]);
+    const { channelKey: _none, ...session } = row(
+      "kick:alphakep",
+      "Rocket League",
+      60,
+      "2026-11-19",
+    );
+    const rows = [
+      timedRow("twitch:115994925", 445, [[600, 1045]], "2026-11-19"),
+      timedRow(
+        "youtube:UCG4lp2gYoPTnsOFySJyEsmg",
+        342,
+        [
+          [781, 1045],
+          [1100, 1178],
+        ],
+        "2026-11-19",
+      ),
+      session,
+    ];
+    removeGameAirtimeOverlap(rows, live);
+    // Estimated: both channels live 600-1045, Twitch on the game all of it.
+    expect(rows[0]!.airtimeMinutes + rows[1]!.airtimeMinutes).toBeCloseTo(445);
+    expect(session.airtimeMinutes).toBe(60);
+  });
+
+  it("leaves a single channel's day as it is, minutes or not", () => {
+    const rows = [
+      timedRow("twitch:115994925", 445, [[600, 1045]], "2026-11-19"),
+    ];
+    removeGameAirtimeOverlap(rows, new Map());
+    expect(rows[0]!.airtimeMinutes).toBe(445);
+  });
 });
 
 describe("getPopularGames with Stream Hatchet's channel and game file", () => {
@@ -539,6 +658,187 @@ describe("getPopularGames with Stream Hatchet's channel and game file", () => {
         measurement: "measured",
       }),
     ]);
+  });
+
+  describe("AlphaKep's Rocket League with the file's minutes", () => {
+    const timedRow = (
+      platform: string,
+      platformUserId: string,
+      day: string,
+      airtimeMinutes: number,
+      minuteIntervals: unknown,
+    ) => ({
+      platform,
+      platformUserId,
+      date: new Date(`${day}T00:00:00.000Z`),
+      gameName: "Rocket League",
+      airtimeMinutes,
+      minutesWatched: 100_000n,
+      minuteIntervals,
+    });
+    const popularGames = (
+      fileRows: unknown[],
+      fileDays: unknown[] = [],
+      sessions: unknown[] = [],
+      snapshots: unknown[] = [],
+    ) =>
+      getPopularGames(
+        {
+          platformAccount: { findMany: vi.fn().mockResolvedValue([]) },
+          shChannelGameDaily: { findMany: vi.fn().mockResolvedValue(fileRows) },
+          shChannelDaily: { findMany: vi.fn().mockResolvedValue(fileDays) },
+          channelGameDailyRollup: { findMany: vi.fn().mockResolvedValue([]) },
+          streamSessionFact: { findMany: vi.fn().mockResolvedValue(sessions) },
+          metricSnapshot: { findMany: vi.fn().mockResolvedValue(snapshots) },
+          game: { findMany: vi.fn().mockResolvedValue([]) },
+          platformGameMapping: { findMany: vi.fn().mockResolvedValue([]) },
+        } as unknown as PrismaClient,
+        {
+          creatorProfileId: "creator-id",
+          limit: 6,
+          now: new Date("2026-11-27T12:00:00.000Z"),
+        },
+      );
+
+    it("2026-11-19 and 2026-11-22: 523 + 442 minutes, the exact unions", async () => {
+      const games = await popularGames([
+        timedRow("twitch", "115994925", "2026-11-19", 445, [[600, 1045]]),
+        timedRow("yt", "UCG4lp2gYoPTnsOFySJyEsmg", "2026-11-19", 342, [
+          [781, 1045],
+          [1100, 1178],
+        ]),
+        timedRow("twitch", "115994925", "2026-11-22", 329, [[700, 1029]]),
+        timedRow("yt", "UCG4lp2gYoPTnsOFySJyEsmg", "2026-11-22", 338, [
+          [804, 1029],
+          [1100, 1213],
+        ]),
+      ]);
+      expect(games).toEqual([
+        expect.objectContaining({
+          gameName: "Rocket League",
+          airtimeMinutes: 523 + 442,
+          platforms: ["twitch", "youtube"],
+        }),
+      ]);
+    });
+
+    it("minutes that do not add up to the row's airtime are not used: the estimate counts", async () => {
+      const days = [
+        {
+          platform: "twitch",
+          platformUserId: "115994925",
+          date: new Date("2026-11-19T00:00:00.000Z"),
+          intervals: [[600, 1045]],
+        },
+        {
+          platform: "yt",
+          platformUserId: "UCG4lp2gYoPTnsOFySJyEsmg",
+          date: new Date("2026-11-19T00:00:00.000Z"),
+          intervals: [[600, 1045]],
+        },
+      ];
+      const [estimated] = await popularGames(
+        [
+          timedRow("twitch", "115994925", "2026-11-19", 445, null),
+          timedRow("yt", "UCG4lp2gYoPTnsOFySJyEsmg", "2026-11-19", 342, null),
+        ],
+        days,
+      );
+      const [guarded] = await popularGames(
+        [
+          timedRow("twitch", "115994925", "2026-11-19", 445, [[600, 1045]]),
+          // 100 minutes stored for a row of 342.
+          timedRow("yt", "UCG4lp2gYoPTnsOFySJyEsmg", "2026-11-19", 342, [
+            [1100, 1200],
+          ]),
+        ],
+        days,
+      );
+      expect(estimated!.airtimeMinutes).toBe(445);
+      expect(guarded!.airtimeMinutes).toBe(estimated!.airtimeMinutes);
+    });
+
+    /**
+     * A third channel with the game that day from a source without minutes
+     * (Kick, not in the file): it counts in full, so the day stays on the
+     * estimate rather than an exact union with a guess added on top. The
+     * two timed rows alone would give 523; the estimate gives 445.
+     */
+    describe("a third channel without minutes on the same day and game", () => {
+      const timedPair = [
+        timedRow("twitch", "115994925", "2026-11-19", 445, [[600, 1045]]),
+        timedRow("yt", "UCG4lp2gYoPTnsOFySJyEsmg", "2026-11-19", 342, [
+          [781, 1045],
+          [1100, 1178],
+        ]),
+      ];
+      const liveDays = ["twitch", "yt"].map((platform, i) => ({
+        platform,
+        platformUserId: i === 0 ? "115994925" : "UCG4lp2gYoPTnsOFySJyEsmg",
+        date: new Date("2026-11-19T00:00:00.000Z"),
+        intervals: [[600, 1045]],
+      }));
+
+      it("a Kick session: the file's two channels are estimated (445), the session adds its 60", async () => {
+        const [game] = await popularGames(timedPair, liveDays, [
+          {
+            platform: "kick",
+            platformUserId: "alphakep",
+            streamBeginsAt: new Date("2026-11-19T10:00:00.000Z"),
+            streamEndsAt: new Date("2026-11-19T11:00:00.000Z"),
+            primaryGameName: "Rocket League",
+            airtimeMinutes: 60,
+            minutesWatched: 6_000n,
+          },
+        ]);
+        expect(game).toEqual(
+          expect.objectContaining({
+            airtimeMinutes: 445 + 60,
+            platforms: ["kick", "twitch", "youtube"],
+          }),
+        );
+      });
+
+      it("a Kick snapshot: the file's two channels are estimated (445), the reading adds its 1", async () => {
+        const [game] = await popularGames(
+          timedPair,
+          liveDays,
+          [],
+          [
+            {
+              platform: "kick",
+              snapshotAt: new Date("2026-11-19T10:00:00.000Z"),
+              extendedMetrics: {
+                IS_LIVE: true,
+                CURRENT_GAME: "Rocket League",
+                LIVE_VIEWER_COUNT: 50,
+              },
+            },
+          ],
+        );
+        expect(game).toEqual(
+          expect.objectContaining({
+            airtimeMinutes: 445 + 1,
+            measurement: "mixed",
+          }),
+        );
+      });
+
+      it("on another day the session leaves the exact union alone", async () => {
+        const [game] = await popularGames(timedPair, liveDays, [
+          {
+            platform: "kick",
+            platformUserId: "alphakep",
+            streamBeginsAt: new Date("2026-11-20T10:00:00.000Z"),
+            streamEndsAt: new Date("2026-11-20T11:00:00.000Z"),
+            primaryGameName: "Rocket League",
+            airtimeMinutes: 60,
+            minutesWatched: 6_000n,
+          },
+        ]);
+        expect(game!.airtimeMinutes).toBe(523 + 60);
+      });
+    });
   });
 });
 

@@ -40,6 +40,7 @@
  * Usage: npx tsx --env-file=apps/web/.env.local workers/check-ingestion-health.ts
  */
 import { prisma } from "@twitchmetrics/database";
+import { leaseExpiresAt } from "../apps/web/src/server/services/streamhatchet/run-lease";
 
 const args = process.argv.slice(2);
 const argValue = (name: string): string | undefined => {
@@ -235,17 +236,20 @@ async function main() {
     }
   }
 
-  // 4. Nothing hung.
+  // 4. Nothing hung. A run that still renews its lease (run-lease.ts) is
+  // alive, however long it has run.
   const stuck = await prisma.ingestionRun.findMany({
     where: {
       jobType: { startsWith: "streamhatchet" },
       status: "running",
       startedAt: { lt: new Date(Date.now() - STUCK_RUN_HOURS * 3_600_000) },
     },
-    select: { jobType: true, startedAt: true },
+    select: { jobType: true, startedAt: true, metadata: true },
     orderBy: { startedAt: "asc" },
   });
   for (const run of stuck) {
+    const now = new Date();
+    if (leaseExpiresAt(run, now).getTime() > now.getTime()) continue;
     failures.push(
       `${run.jobType} running since ${run.startedAt.toISOString()}`,
     );
